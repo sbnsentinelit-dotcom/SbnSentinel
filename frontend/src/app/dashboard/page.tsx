@@ -1,4 +1,6 @@
 'use client';
+import { authStorage } from '@/utils/authStorage';
+
 import { fetchWithAuth } from '@/utils/fetchWithAuth';
 import { signOut } from '@/utils/signOut';
 import { startSessionHeartbeat } from '@/utils/sessionActivity';
@@ -67,12 +69,16 @@ export default function Dashboard() {
   const [isNotifOpen, setIsNotifOpen] = useState(false);
   // MS-001: the bell's inbox and unread count come from the server, with a read mark per user.
   const [inbox, setInbox] = useState<{ unread_count: number; items: any[] } | null>(null);
+  const [inboxFilter, setInboxFilter] = useState('all');
+  const inboxSequence = React.useRef(0);
   const loadInbox = React.useCallback(async () => {
+    const sequence = ++inboxSequence.current;
     try {
-      const res = await fetchWithAuth(`${process.env.NEXT_PUBLIC_BACKEND_URL || ''}/api/v1/notifications?limit=10`);
-      setInbox(await res.json());
-    } catch { setInbox(null); }
-  }, []);
+      const res = await fetchWithAuth(`${process.env.NEXT_PUBLIC_BACKEND_URL || ''}/api/v1/notifications?limit=50&status=${inboxFilter}`);
+      const data = await res.json();
+      if (sequence === inboxSequence.current) setInbox(data);
+    } catch { if (sequence === inboxSequence.current) setInbox(null); }
+  }, [inboxFilter]);
   const markRead = async (id: string) => {
     try {
       await fetchWithAuth(`${process.env.NEXT_PUBLIC_BACKEND_URL || ''}/api/v1/notifications/${id}/read`, { method: 'POST' });
@@ -88,7 +94,7 @@ export default function Dashboard() {
   // Activity on the screen keeps the server session alive; doing nothing still ends it on time.
   useEffect(() => startSessionHeartbeat(), []);
   useEffect(() => {
-    if (!localStorage.getItem('token')) return;
+    if (!authStorage().getItem('token')) return;
     loadInbox();
     const timer = setInterval(loadInbox, 60000);
     return () => clearInterval(timer);
@@ -313,9 +319,9 @@ export default function Dashboard() {
 
   // Check for active session token and load settings on page load
   useEffect(() => {
-    const token = localStorage.getItem('token');
-    const role = localStorage.getItem('userRole');
-    const userStr = localStorage.getItem('user');
+    const token = authStorage().getItem('token');
+    const role = authStorage().getItem('userRole');
+    const userStr = authStorage().getItem('user');
     
     if (userStr) {
       try {
@@ -497,7 +503,7 @@ export default function Dashboard() {
                     <SidebarItem icon={Building2} label="Clinics & Facilities" active={activeTab === 'settings-clinics'} onClick={() => { setActiveTab('settings-clinics'); setIsMobileMenuOpen(false); }} />
                   )}
                   <SidebarItem icon={CreditCard} label="Billing & Plans" active={activeTab === 'settings-billing'} onClick={() => { setActiveTab('settings-billing'); setIsMobileMenuOpen(false); }} />
-                  <SidebarItem icon={Bell} label="Notifications" active={activeTab === 'settings-notifications'} onClick={() => { setActiveTab('settings-notifications'); setIsMobileMenuOpen(false); }} />
+                  <SidebarItem icon={Bell} label="Notifications" active={isNotifOpen} onClick={() => { loadInbox(); setIsNotifOpen(true); setIsProfileOpen(false); setIsMsgOpen(false); setIsMobileMenuOpen(false); }} />
                   <SidebarItem icon={Shield} label="Security & Compliance" active={activeTab === 'settings-security'} onClick={() => { setActiveTab('settings-security'); setIsMobileMenuOpen(false); }} />
                   {['super_admin'].includes(userRole) && (
                     <SidebarItem icon={Building2} label="Organization Details" active={activeTab === 'settings-general'} onClick={() => { setActiveTab('settings-general'); setIsMobileMenuOpen(false); }} />
@@ -540,16 +546,16 @@ export default function Dashboard() {
                     aria-label={`Notifications${inbox ? `, ${inbox.unread_count} unread` : ''}`}
                   >
                     <Bell className="w-5 h-5 text-white/80 hover:text-white" />
-                    {(inbox ? inbox.unread_count : signals.length) > 0 && (
+                    {(inbox?.unread_count ?? 0) > 0 && (
                       <span className="absolute -top-1.5 -right-1.5 w-4 h-4 bg-[#EF4444] text-white text-[9px] font-bold rounded-full flex items-center justify-center border-2 border-[#120524]">
-                        {(inbox ? inbox.unread_count : signals.length) > 99 ? '99+' : (inbox ? inbox.unread_count : signals.length)}
+                        {(inbox?.unread_count ?? 0) > 99 ? '99+' : (inbox?.unread_count ?? 0)}
                       </span>
                     )}
                   </button>
                   {isNotifOpen && (
                     <div className="absolute right-0 mt-4 w-80 bg-[#120524] border border-white/10 rounded-[16px] premium-shadow z-50 animate-in fade-in slide-in-from-top-2">
                       <div className="p-3 border-b border-white/10 flex justify-between items-center">
-                        <p className="text-sm font-bold text-white">Live Signals & Notifications ({inbox ? `${inbox.unread_count} unread` : signals.length})</p>
+                        <p className="text-sm font-bold text-white">Live Signals & Notifications ({inbox ? `${inbox.unread_count} unread` : 'unavailable'})</p>
                         <div className="flex items-center gap-3">
                           {inbox && inbox.unread_count > 0 && (
                             <button type="button" onClick={markAllRead} className="text-xs text-white/70 font-bold hover:underline focus:outline-none focus:ring-2 focus:ring-blue-400 rounded-sm">Mark all read</button>
@@ -557,6 +563,13 @@ export default function Dashboard() {
                           <button type="button" onClick={() => setIsNotifOpen(false)} className="text-xs text-blue-400 font-bold hover:underline focus:outline-none focus:ring-2 focus:ring-blue-400 rounded-sm">Close</button>
                         </div>
                       </div>
+                      <label className="flex items-center justify-between px-3 py-2 text-xs">
+                        Show notifications
+                        <select aria-label="Filter notifications" value={inboxFilter} onChange={e => setInboxFilter(e.target.value)} className="bg-[#120524]">
+                          <option value="all">All</option><option value="unread">Unread</option><option value="read">Read</option>
+                        </select>
+                      </label>
+                      <button onClick={() => { setIsNotifOpen(false); setActiveTab('settings-notifications'); }} className="px-4 py-1 text-xs">Notification preferences</button>
                       <div className="max-h-80 overflow-y-auto custom-scrollbar">
                         {inbox ? (inbox.items.length === 0 ? (
                           <div className="p-6 text-center text-xs text-white/50">No notifications.</div>
@@ -569,21 +582,8 @@ export default function Dashboard() {
                                 <p className="text-[10px] text-white/60 font-bold mt-1">{n.timestamp ? new Date(n.timestamp).toLocaleTimeString() : ''}</p>
                               </div>
                             </button>
-                        ))) : signals.length === 0 ? (
-                          <div className="p-6 text-center text-xs text-white/50">No backend signals detected.</div>
-                        ) : (
-                          // Notifications (e.g. evidence not found) stay on top of the bell list.
-                          [...signals.filter((s: any) => s.metadata?.notification), ...signals.filter((s: any) => !s.metadata?.notification)]
-                            .slice(0, 10).map((n: any, i: number) => (
-                            <button type="button" key={n.id || i} onClick={() => { setReturnTab(activeTab); setActiveSignalId(n.id); setActiveTab('signals-detail'); setIsNotifOpen(false); }} className="w-full text-left p-3 border-b border-white/10 hover:bg-white/10 cursor-pointer transition-colors flex gap-3 focus:outline-none focus:ring-2 focus:ring-inset focus:ring-blue-400">
-                              <div className={`mt-1 w-2 h-2 rounded-full flex-shrink-0 ${n.risk_level === 'Critical' || n.risk_level === 'High' ? 'bg-[#EF4444]' : n.risk_level === 'Moderate' ? 'bg-[#F59E0B]' : 'bg-[#10B981]'}`}></div>
-                              <div className="min-w-0 flex-1">
-                                <p className="text-xs font-bold text-white truncate">{n.source} • {n.type}</p>
-                                <p className="text-xs text-white/70 font-medium mt-0.5 line-clamp-2">{n.message}</p>
-                                <p className="text-[10px] text-white/60 font-bold mt-1">{n.timestamp ? new Date(n.timestamp).toLocaleTimeString() : 'Live Stream'}</p>
-                              </div>
-                            </button>
-                          ))
+                        ))) : (
+                          <div className="p-6 text-center text-xs text-white/60">Inbox unavailable.</div>
                         )}
                       </div>
                       <div className="p-2 border-t border-white/10 text-center">

@@ -82,26 +82,6 @@ DEMO_ORG_ID = "ORG-UAE-01"
 DEMO_ORG_NAME = "Sentinel UAE Medical Center"
 
 
-def record_existing_workbook_import(db: Session) -> int:
-    """A database imported before import records existed: the demo clinic's encounters whose ids are
-    the workbook's own ids are recorded as that workbook import, once. Nothing else is counted."""
-    from app.models.integration_evidence import DataImportModel
-    from app.services.workbook_dataset import encounters as workbook_encounters
-    clinic_id = "DXB-CLINIC-01"
-    if db.query(DataImportModel).filter(DataImportModel.clinic_id == clinic_id,
-                                        DataImportModel.source_kind == "workbook").first():
-        return 0
-    ids = {w["encounter_id"] for w in workbook_encounters()}
-    present = sum(1 for (eid,) in db.query(EncounterModel.id).filter(EncounterModel.clinic_id == clinic_id).all()
-                  if eid in ids)
-    if present:
-        db.add(DataImportModel(clinic_id=clinic_id, source_kind="workbook", source_label="Clinic billing workbook",
-                               accepted_count=present, completed_at=datetime.utcnow(),
-                               recorded_by="recorded from the workbook's encounter ids"))
-        db.commit()
-    return present
-
-
 def ensure_demo_organization(db: Session):
     """The demo organization that owns the demo clinic (MS-001: every clinic belongs to an organization)."""
     from app.models.organization import OrganizationModel
@@ -119,47 +99,22 @@ def ensure_demo_organization(db: Session):
         db.commit()
     clinic = db.query(ClinicModel).filter(ClinicModel.id == "DXB-CLINIC-01").first()
     if clinic is not None and not clinic.org_id:
-        clinic.org_id = DEMO_ORG_ID
-        db.commit()
+        from app.models.integration_evidence import OwnershipReviewModel
+        disputed = db.query(OwnershipReviewModel).filter_by(
+            subject_type="clinic", subject_id=clinic.id, resolved_at=None).first()
+        if disputed is None:
+            clinic.org_id = DEMO_ORG_ID
+            db.commit()
     return org
 
 
-def seed_dubai_data(db: Session):
-    """
-    Seeds the complete UAE Dubai healthcare dataset into the provided database session.
-    """
-    from app.core.config import get_deployment_currency
-    curr = get_deployment_currency()
-
-    clinic_id = "DXB-CLINIC-01"
-    clinic = db.query(ClinicModel).filter(ClinicModel.id == clinic_id).first()
-    if not clinic:
-        clinic = ClinicModel(
-            id=clinic_id,
-            name="Sentinel UAE Medical Center - Dubai",
-            address="Building 47, Dubai Healthcare City (DHCC), Dubai, UAE",
-            phone="+971 4 362 4700",
-            status="Active",
-            org_id=DEMO_ORG_ID,
-            created_at=datetime.utcnow(),
-            updated_at=datetime.utcnow()
-        )
-        db.add(clinic)
-        db.commit()
-    ensure_demo_organization(db)
-
-    # 1-2. Patients and encounters come from the clinic's UAE billing workbook (client_excel.json):
-    # 500 patients (directory reads them from the workbook) and 789 historical encounters with their
-    # own identifiers. Nothing is invented here: no live statuses, waits or stage times. Today's live
-    # visits are produced as visit events by the visit generator, and every Patient Flow number is
-    # calculated from those events.
-    from app.services.workbook_dataset import encounters as workbook_encounters
-
+def import_workbook_encounters(db: Session, clinic_id: str, workbook_rows):
+    """Persist new encounters and their completed workbook import in the same transaction."""
     existing_enc_ids = {e.id for e in db.query(EncounterModel.id).all()}
     encounters_data = []  # encounters that have a claim, in claim order (CLM2026000001 is the first)
     imported_now = 0
 
-    for w in workbook_encounters():
+    for w in workbook_rows:
         enc_id = w["encounter_id"]
         diagnosis = (f"{w['diagnosis_code']} - {w['diagnosis_description']}"
                      if w.get("diagnosis_code") else w.get("diagnosis_description"))
@@ -219,16 +174,53 @@ def seed_dubai_data(db: Session):
                                recorded_by="workbook import"))
     db.commit()
 
+    return encounters_data
+
+
+def seed_dubai_data(db: Session):
+    """
+    Seeds the complete UAE Dubai healthcare dataset into the provided database session.
+    """
+    from app.core.config import get_deployment_currency
+    curr = get_deployment_currency()
+
+    clinic_id = "DXB-CLINIC-01"
+    clinic = db.query(ClinicModel).filter(ClinicModel.id == clinic_id).first()
+    if not clinic:
+        clinic = ClinicModel(
+            id=clinic_id,
+            name="Sentinel UAE Medical Center - Dubai",
+            address="Building 47, Dubai Healthcare City (DHCC), Dubai, UAE",
+            phone="+971 4 362 4700",
+            status="Active",
+            org_id=DEMO_ORG_ID,
+            created_at=datetime.utcnow(),
+            updated_at=datetime.utcnow()
+        )
+        db.add(clinic)
+        db.commit()
+    ensure_demo_organization(db)
+    if clinic.org_id != DEMO_ORG_ID:
+        raise ValueError("Resolve the demo clinic ownership before importing its workbook")
+
+    # 1-2. Patients and encounters come from the clinic's UAE billing workbook (client_excel.json):
+    # 500 patients (directory reads them from the workbook) and 789 historical encounters with their
+    # own identifiers. Nothing is invented here: no live statuses, waits or stage times. Today's live
+    # visits are produced as visit events by the visit generator, and every Patient Flow number is
+    # calculated from those events.
+    from app.services.workbook_dataset import encounters as workbook_encounters
+
+    encounters_data = import_workbook_encounters(db, clinic_id, workbook_encounters())
+
     # 3. Seed 766 Claims
     existing_claims = {c.claim_id for c in db.query(FinancialClaimModel.claim_id).all()}
     claims_to_add = []
     lines_to_add = []
-    for i in range(1, 767):
+    for i, enc in enumerate(encounters_data, 1):
         clm_id = f"CLM2026{i:06d}"
         if clm_id in existing_claims:
             continue
 
-        enc = encounters_data[i - 1]
         billed = enc["billed_amt"]
 
         if enc["billing_status"] == "Paid":
@@ -333,7 +325,6 @@ def seed_dubai_data(db: Session):
         if rec_id in existing_receipts:
             continue
 
-        enc = encounters_data[i - 1]
         paid_val = round(enc["billed_amt"] * 0.80, 2)
         remit_id = f"CHK-UAE-{202600 + i}"
 

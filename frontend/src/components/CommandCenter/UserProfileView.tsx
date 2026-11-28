@@ -1,3 +1,5 @@
+
+import { authStorage } from '@/utils/authStorage';
 import React, { useCallback, useState } from 'react';
 import { User, Mail, Lock, Shield, Phone, Building, CheckCircle, AlertTriangle, Monitor } from 'lucide-react';
 import { fetchWithAuth } from '@/utils/fetchWithAuth';
@@ -84,11 +86,10 @@ export const UserProfileView = () => {
           } catch { /* platform users have no organization */ }
         }
         applyUser(user, clinicName || (user.role === 'System Administrator' ? 'Platform' : ''));
-        localStorage.setItem('user', JSON.stringify(user));
+        authStorage().setItem('user', JSON.stringify(user));
+        setLoaded(true);
       } catch (e) {
         setLoadError(errorText(e, 'Could not load your profile.'));
-      } finally {
-        setLoaded(true);
       }
       try {
         const p = await (await fetch(`${API}/api/v1/auth/password-policy`)).json();
@@ -115,7 +116,7 @@ export const UserProfileView = () => {
       });
       const user = await res.json();
       applyUser(user, profileData.clinic);
-      localStorage.setItem('user', JSON.stringify(user));
+      authStorage().setItem('user', JSON.stringify(user));
       setSaveState({ ok: true, text: 'Profile updated successfully' });
     } catch (err) {
       setSaveState({ ok: false, text: errorText(err, 'Profile was not saved.') });

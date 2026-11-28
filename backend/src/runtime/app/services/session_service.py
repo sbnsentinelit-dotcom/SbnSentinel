@@ -61,12 +61,20 @@ def check(db: Session, sid: str, user: User):
         db.commit()
         return None, "expired"
     if now - row.last_seen_at > idle_limit():
-        end(db, row, "idle_timeout", at=row.last_seen_at + idle_limit())
-        from app.core.access import record
-        record(db, user, "SECURITY:SESSION_IDLE_TIMEOUT", "Authentication", target_type="session", target_id=row.id,
-               detail=f"no activity for {int(idle_limit().total_seconds() // 60)} minutes")
+        changed = db.query(UserSessionModel).filter(
+            UserSessionModel.id == sid, UserSessionModel.ended_at.is_(None),
+            UserSessionModel.last_seen_at == row.last_seen_at,
+        ).update({"ended_at": row.last_seen_at + idle_limit(), "end_reason": "idle_timeout"},
+                 synchronize_session=False)
+        if changed:
+            from app.core.access import record
+            record(db, user, "SECURITY:SESSION_IDLE_TIMEOUT", "Authentication", target_type="session", target_id=sid,
+                   detail=f"no activity for {int(idle_limit().total_seconds() // 60)} minutes")
         db.commit()
-        return None, "idle_timeout"
+        if changed:
+            return None, "idle_timeout"
+        db.refresh(row)
+        return (None, row.end_reason) if row.ended_at else (row, None)
     return row, None
 
 
@@ -74,9 +82,12 @@ def record_activity(db: Session, row: UserSessionModel) -> bool:
     """A person used the screen (typing, clicking): move last activity, at most once a minute."""
     now = datetime.utcnow()
     if now - row.last_seen_at >= ACTIVITY_EVERY:
-        row.last_seen_at = now
+        changed = db.query(UserSessionModel).filter(
+            UserSessionModel.id == row.id, UserSessionModel.ended_at.is_(None),
+            UserSessionModel.last_seen_at <= now - ACTIVITY_EVERY,
+        ).update({"last_seen_at": now}, synchronize_session=False)
         db.commit()
-        return True
+        return bool(changed)
     return False
 
 

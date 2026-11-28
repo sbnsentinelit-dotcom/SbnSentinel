@@ -1,3 +1,5 @@
+
+import { authStorage } from '@/utils/authStorage';
 import React, { useState, useEffect } from 'react';
 import { createPortal } from 'react-dom';
 import { fetchWithAuth } from '@/utils/fetchWithAuth';
@@ -35,7 +37,7 @@ export const ClinicalLogsView: React.FC = () => {
     const defaults = ['City Heart - Dr Jenkins', 'Vijay Maurya'];
     if (typeof window !== 'undefined') {
       try {
-        const saved = localStorage.getItem('user');
+        const saved = authStorage().getItem('user');
         if (saved) {
           const parsed = JSON.parse(saved);
           if (parsed.full_name) defaults.unshift(parsed.full_name);
@@ -48,7 +50,7 @@ export const ClinicalLogsView: React.FC = () => {
   useEffect(() => {
     const fetchDoctors = async () => {
       try {
-        const userRole = typeof window !== 'undefined' ? localStorage.getItem('userRole') : '';
+        const userRole = typeof window !== 'undefined' ? authStorage().getItem('userRole') : '';
         if (userRole === 'super_admin') {
           const res = await fetchWithAuth(`${process.env.NEXT_PUBLIC_BACKEND_URL}/api/v1/super-admin/users`);
           if (res.ok) {

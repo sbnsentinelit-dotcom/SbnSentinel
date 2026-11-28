@@ -61,7 +61,7 @@ def get_audit_logs(
     elif is_org_wide(current_user):
         q = q.filter(AuditLogModel.org_id == require_org(current_user))
     else:
-        own_clinic = require_clinic(current_user)
+        own_clinic = require_clinic(current_user, db)
         q = q.filter(AuditLogModel.org_id == require_org(current_user),
                      or_(AuditLogModel.clinic_id == own_clinic, AuditLogModel.user_system == current_user.email))
     if clinic_id:

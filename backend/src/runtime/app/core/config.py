@@ -50,6 +50,7 @@ class Settings(BaseSettings):
     BUILD_ID: str = "unknown"
     BOOTSTRAP_ADMIN_PASSWORD: str = ""
 
+    PRACTICE_FUSION_ALLOWED_HOSTS: list[str] = ["practicefusion.com", "patientfusion.com"]
     ENABLE_PRACTICE_FUSION: bool = False
     ENABLE_LIVE_SIMULATION: bool = False
 

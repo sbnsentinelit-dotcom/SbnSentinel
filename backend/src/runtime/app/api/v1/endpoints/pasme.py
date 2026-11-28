@@ -1,3 +1,4 @@
+import asyncio
 import os
 import time
 
@@ -69,6 +70,7 @@ class ConnectionManager:
 
 
 manager = ConnectionManager()
+CHAT_RECHECK_SECONDS = 15
 
 
 @router.websocket("/chat/ws/{room_id}")
@@ -98,7 +100,17 @@ async def websocket_chat(websocket: WebSocket, room_id: str, token: str, db: Ses
     last_msg_time = 0
     try:
         while True:
-            data = await websocket.receive_json()
+            try:
+                data = await asyncio.wait_for(websocket.receive_json(), timeout=CHAT_RECHECK_SECONDS)
+            except asyncio.TimeoutError:
+                if _chat_member_ok(token, room_id):
+                    continue
+                await websocket.close(code=1008)
+                return
+
+            if not _chat_member_ok(token, room_id):
+                await websocket.close(code=1008)
+                return
 
             if len(str(data)) > 2048:
                 await websocket.send_json({"error": "Message too large"})
@@ -110,10 +122,6 @@ async def websocket_chat(websocket: WebSocket, room_id: str, token: str, db: Ses
                 continue
             last_msg_time = now
 
-            if not _chat_member_ok(token, room_id):
-                manager.disconnect(websocket, room_id)
-                await websocket.close(code=1008)
-                return
             db.refresh(user)
 
             data["sender_id"] = user_id
@@ -122,6 +130,8 @@ async def websocket_chat(websocket: WebSocket, room_id: str, token: str, db: Ses
 
             await manager.broadcast(room_id, data)
     except WebSocketDisconnect:
+        pass
+    finally:
         manager.disconnect(websocket, room_id)
 
 

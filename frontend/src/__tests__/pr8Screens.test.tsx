@@ -174,3 +174,20 @@ describe('PR #8 screens', () => {
     expect((screen.getByLabelText('Last Name') as HTMLInputElement).value).toBe('Khan');
   });
 });
+
+test('draft and registration carry the clinic selected in a two-clinic organization', async () => {
+  install((url, method) => {
+    if (url.endsWith('/clinics')) return json([{id: 'c1', name: 'One', status: 'Active'}, {id: 'c2', name: 'Two', status: 'Active'}]);
+    if (url.includes('/sync-status')) return json({configured: false, connections: [], last_run: null, last_success: null});
+    if (url.endsWith('/reality/connect') && method === 'POST') return json({verification: 'registered_unverified'}, 201);
+    return undefined;
+  });
+  render(<SettingsView activeMenuProp="integrations" />);
+  const clinic = await screen.findByLabelText('Clinic to sync');
+  fireEvent.change(clinic, {target: {value: 'c2'}});
+  await act(async () => { fireEvent.click(screen.getByText('Save Draft')); });
+  await act(async () => { fireEvent.click(screen.getByText('Save & Activate Integration')); });
+  const registrations = calls.filter(c => c.url.endsWith('/reality/connect'));
+  expect(registrations.map(c => c.body.clinic_id)).toEqual(['c2', 'c2']);
+  expect(registrations[0].body.status).toBe('Draft');
+});

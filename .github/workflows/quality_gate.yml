@@ -235,6 +235,21 @@ jobs:
       run: |
         pytest tests/integration/test_ms001_foundation.py tests/integration/test_pr8_remediation.py -v
 
+    - name: Check out the pre-MS-001 migration source
+      uses: actions/checkout@v4
+      with:
+        ref: 665fa4fc8f13a894499b9e8aea68ca41ae3c6340
+        path: ms001-baseline
+        persist-credentials: false
+
+    - name: Verify populated base-to-head PostgreSQL migration
+      env:
+        PGPASSWORD: sentinel-ci-only
+        MS001_UPGRADE_DATABASE_URL: postgresql://sentinel:sentinel-ci-only@localhost:5432/ms001_upgrade_fixture
+      run: |
+        createdb -h localhost -U sentinel ms001_upgrade_fixture
+        python tests/migrations/verify_ms001_upgrade.py ../ms001-baseline/backend
+
   frontend-quality:
     name: Frontend Quality Assurance
     runs-on: ubuntu-latest
@@ -276,4 +291,17 @@ jobs:
       run: npm run lint
 
     - name: Build Application
+      env:
+        NEXT_PUBLIC_BACKEND_URL: http://127.0.0.1:58231
       run: npm run build
+
+    - name: Set up Python for browser acceptance
+      uses: actions/setup-python@v5
+      with:
+        python-version: "3.11"
+
+    - name: Verify dashboard polling and genuine user activity in Chrome
+      run: |
+        python -m pip install -r ../backend/requirements.txt
+        npm install --prefix "$RUNNER_TEMP/ms001-browser" --no-save --no-package-lock playwright-core@1.62.1
+        CHROME_BIN="$(command -v google-chrome)" NODE_PATH="$RUNNER_TEMP/ms001-browser/node_modules" python ../backend/tests/browser/run_ms001.py

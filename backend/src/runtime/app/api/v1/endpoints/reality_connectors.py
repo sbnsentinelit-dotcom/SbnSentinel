@@ -72,7 +72,7 @@ def _clinic_for_connector(db: Session, actor, requested):
     one of its clinics (or the only one); a platform user names any clinic."""
     from app.core.access import CLINIC_BOUND, clinic_for, require_clinic, require_org, role_of
     if role_of(actor) in CLINIC_BOUND:
-        own = require_clinic(actor)
+        own = require_clinic(actor, db)
         if requested and requested != own:
             raise HTTPException(status_code=403, detail="Cross-scope access denied")
         return own
@@ -121,19 +121,21 @@ def run_probe(c: ConnectorModel):
     return a token. Returns (outcome, detail); never "verified" without that result."""
     try:
         from app.integrations.core.registry import registry
-        adapter = registry.create(c.name, config=dict(c.config or {}))
+        config = {**(c.config or {}), "id": c.id, "_registered_connection": True}
+        adapter = registry.create(c.vendor_id or c.name, config=config)
     except Exception as e:  # the adapter itself could not be built
         return "unavailable", f"Provider adapter could not start: {e}"
     if not adapter:
         return "unavailable", "No provider adapter for this connection"
     auth = getattr(adapter, "auth", None)
-    if auth is None or not hasattr(auth, "authenticate"):
+    check = getattr(adapter, "probe", None) or getattr(auth, "authenticate", None)
+    if check is None:
         return "unavailable", "This provider has no authentication check"
     try:
         import asyncio
-        result = asyncio.run(auth.authenticate())
-    except Exception as e:
-        return "failed", f"Provider authentication failed: {e}"
+        result = asyncio.run(check())
+    except Exception:
+        return "failed", "Provider authentication failed"
     if not result or not getattr(result, "access_token", None):
         return "failed", "Provider authentication returned no token"
     return "verified", None
@@ -309,14 +311,15 @@ def verify_connection(connector_id: str, db: Session = Depends(get_db), current_
         record(db, actor, "CONNECTOR_CHECKED", "Integration Center", clinic_id=c.clinic_id, target_type="connector",
                target_id=c.id, detail=f"provider check: {v['verification']}")
     db.commit()
+    connector_store.forget(c.id)
     return connector_view(db, c)
 
 
-def _imported_count(result: Dict[str, Any]) -> int:
-    for key in ("imported_count", "records_imported", "records_processed", "count"):
-        if isinstance(result.get(key), int):
+def _imported_count(result: Dict[str, Any]) -> Optional[int]:
+    for key in ("imported_count", "processed", "records_imported", "records_processed", "count"):
+        if type(result.get(key)) is int and result[key] >= 0:
             return result[key]
-    return 0
+    return None
 
 
 async def _run_sync(db: Session, c: ConnectorModel, actor) -> Dict[str, Any]:
@@ -327,12 +330,20 @@ async def _run_sync(db: Session, c: ConnectorModel, actor) -> Dict[str, Any]:
                                 status="running", requested_by=getattr(actor, "email", None))
     db.add(run)
     db.commit()
-    result = await connector_manager.sync_connector(c.id)
+    try:
+        result = await connector_manager.sync_connector(c.id)
+    except Exception:
+        result = {"status": "Failed", "error": "The provider sync did not complete"}
     db.refresh(run)
     run.finished_at = datetime.utcnow()
+    if not isinstance(result, dict):
+        result = {"status": "Failed", "error": "Provider returned an invalid sync response"}
+    count = _imported_count(result)
+    if result.get("status") == "Success" and count is None:
+        result = {"status": "Failed", "error": "Provider returned no accepted record count"}
     if result.get("status") == "Success":
-        run.status, run.imported_count = "succeeded", _imported_count(result)
-        db.add(DataImportModel(clinic_id=c.clinic_id, source_kind="connector", source_label=c.type or c.name,
+        run.status, run.imported_count = "succeeded", count
+        db.add(DataImportModel(clinic_id=c.clinic_id, source_kind="connector", source_label=c.name,
                                connector_id=c.id, run_id=run.id, accepted_count=run.imported_count,
                                completed_at=run.finished_at, recorded_by=run.requested_by))
     else:
@@ -366,6 +377,8 @@ async def trigger_connector_sync(request: ConnectorSyncRequest, db: Session = De
     """
     actor = _actor(current_user)
     c = _in_scope(db, actor, request.connector_id)
+    if actor is not None and verification_of(db, c)["verification"] != "verified":
+        raise HTTPException(status_code=409, detail="A current provider check is required")
     run = await _run_sync(db, c, actor)
     if run["status"] != "succeeded":
         raise HTTPException(status_code=400, detail=run["error"])
@@ -378,13 +391,12 @@ class ClinicSyncRequest(BaseModel):
 
 def _sync_status(db: Session, clinic_id: str) -> Dict[str, Any]:
     from app.models.integration_evidence import ConnectorSyncRunModel
-    connectors = db.query(ConnectorModel).filter(ConnectorModel.clinic_id == clinic_id,
-                                                 ConnectorModel.status != "Draft").all()
+    connectors = db.query(ConnectorModel).filter_by(clinic_id=clinic_id).all()
     runs = db.query(ConnectorSyncRunModel).filter(ConnectorSyncRunModel.clinic_id == clinic_id)
     last_run = runs.order_by(ConnectorSyncRunModel.started_at.desc()).first()
     last_ok = runs.filter(ConnectorSyncRunModel.status == "succeeded") \
         .order_by(ConnectorSyncRunModel.finished_at.desc()).first()
-    return {"clinic_id": clinic_id, "configured": bool(connectors),
+    return {"clinic_id": clinic_id, "configured": any(c.status != "Draft" for c in connectors),
             "connections": [connector_view(db, c) for c in connectors],
             "last_run": _run_view(last_run), "last_success": _run_view(last_ok)}
 

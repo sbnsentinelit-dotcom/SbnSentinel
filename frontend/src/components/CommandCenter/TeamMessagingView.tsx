@@ -1,3 +1,5 @@
+
+import { authStorage } from '@/utils/authStorage';
 import React, { useState, useEffect, useRef } from 'react';
 import { Search, MessageSquare, Send, CheckCircle2 } from 'lucide-react';
 import { getBackendWsBaseUrl } from '@/utils/wsUrl';
@@ -94,7 +96,7 @@ export const TeamMessagingView: React.FC<{ currentUser?: { full_name: string }; 
   useEffect(() => {
     // The backend room is "org_<org id>" and the socket is authenticated with the session token.
     const base = getBackendWsBaseUrl();
-    const token = typeof window !== 'undefined' ? localStorage.getItem('token') : null;
+    const token = typeof window !== 'undefined' ? authStorage().getItem('token') : null;
     if (!base || !token || !orgId) return;
     const socket = new WebSocket(
       `${base}/api/v1/pasme/chat/ws/${encodeURIComponent(`org_${orgId}`)}?token=${encodeURIComponent(token)}`

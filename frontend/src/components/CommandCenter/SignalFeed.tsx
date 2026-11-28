@@ -1,3 +1,5 @@
+
+import { authStorage } from '@/utils/authStorage';
 import { fetchWithAuth } from '@/utils/fetchWithAuth';
 import React, { useState, useEffect, useRef } from 'react';
 import { createPortal } from 'react-dom';
@@ -311,7 +313,7 @@ export const SignalFeed: React.FC<SignalFeedProps> = ({ setActiveTab, onSignalSe
                   setIsDispatching(true);
                   
                   try {
-                    const userStr = localStorage.getItem('user');
+                    const userStr = authStorage().getItem('user');
                     const user = userStr ? JSON.parse(userStr) : null;
                     const userEmail = user?.email || "admin@sbnsentinel.com";
                     

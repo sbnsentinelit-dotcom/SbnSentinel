@@ -1,4 +1,6 @@
 'use client';
+import { authStorage } from '@/utils/authStorage';
+
 import React, { useEffect, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { SuperAdminPanel } from '@/components/CommandCenter/SuperAdminPanel';
@@ -14,9 +16,9 @@ export default function SuperAdminPage() {
   useEffect(() => startSessionHeartbeat(), []);
 
   useEffect(() => {
-    const token = localStorage.getItem('token');
-    const role = localStorage.getItem('userRole');
-    const userData = localStorage.getItem('user');
+    const token = authStorage().getItem('token');
+    const role = authStorage().getItem('userRole');
+    const userData = authStorage().getItem('user');
 
     if (!token || (role !== 'super_admin' && role !== 'System Administrator')) {
       router.push('/');

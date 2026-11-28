@@ -67,10 +67,10 @@ def require_org(user: User) -> str:
     return user.org_id
 
 
-def require_clinic(user: User) -> str:
+def require_clinic(user: User, db: Session) -> str:
     if not user.clinic_id:
         raise HTTPException(status_code=403, detail="Missing required clinic scope")
-    return user.clinic_id
+    return clinic_for(db, user, user.clinic_id).id
 
 
 def target_org(user: User, org_id: Optional[str]) -> str:
@@ -98,7 +98,10 @@ def visible_clinic_ids(db: Session, user: User, org_id: Optional[str] = None) ->
         raise HTTPException(status_code=403, detail="Cross-scope access denied")
     if is_org_wide(user):
         return [c for (c,) in db.query(ClinicModel.id).filter(ClinicModel.org_id == own).all()]
-    return [require_clinic(user)]
+    if not user.clinic_id:
+        raise HTTPException(status_code=403, detail="Missing required clinic scope")
+    query = db.query(ClinicModel.id).filter_by(id=user.clinic_id, org_id=own)
+    return [clinic_id for (clinic_id,) in query]
 
 
 def clinic_for(db: Session, user: User, clinic_id: str, write: bool = False):
@@ -137,7 +140,7 @@ def user_for(db: Session, actor: User, user_id: int) -> User:
         own = require_org(actor)
         if target.org_id != own:
             raise HTTPException(status_code=404, detail="User not found")
-        if role_of(actor) == R.CLINIC_ADMINISTRATOR.value and target.clinic_id != actor.clinic_id:
+        if role_of(actor) == R.CLINIC_ADMINISTRATOR.value and target.clinic_id != require_clinic(actor, db):
             raise HTTPException(status_code=404, detail="User not found")
     from app.models.user import role_rank
     if target.id != actor.id and role_rank(target.role) > role_rank(actor.role):

@@ -2,7 +2,7 @@
 import uuid
 from datetime import datetime
 
-from sqlalchemy import Column, DateTime, Integer, String, UniqueConstraint
+from sqlalchemy import Boolean, Column, DateTime, Integer, String, UniqueConstraint
 
 from app.db.database import Base
 
@@ -34,3 +34,14 @@ class NotificationReadModel(Base):
     user_id = Column(Integer, index=True, nullable=False)
     signal_id = Column(String, index=True, nullable=False)
     read_at = Column(DateTime, nullable=False, default=datetime.utcnow)
+
+
+class UserNotificationPreferences(Base):
+    __tablename__ = "user_notification_preferences"
+
+    user_id = Column(Integer, primary_key=True)
+    notify_sms = Column(Boolean, nullable=False)
+    notify_email = Column(Boolean, nullable=False)
+    notify_desktop = Column(Boolean, nullable=False)
+    notify_copay = Column(Boolean, nullable=False)
+    reminder_interval = Column(String, nullable=False)

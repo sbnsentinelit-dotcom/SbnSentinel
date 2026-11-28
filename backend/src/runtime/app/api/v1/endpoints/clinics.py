@@ -28,14 +28,14 @@ def _sources(db: Session, clinic: ClinicModel) -> List[Dict[str, Any]]:
     """What this clinic's data actually comes from: recorded imports only (PR #8 A8). Records typed in
     by hand are not an import. A clinic with no recorded workbook import shows it as not configured."""
     from app.models.integration_evidence import DataImportModel
-    rows = db.query(DataImportModel.source_kind, DataImportModel.source_label,
+    rows = db.query(DataImportModel.source_kind, DataImportModel.source_label, DataImportModel.connector_id,
                     func.sum(DataImportModel.accepted_count), func.max(DataImportModel.completed_at),
                     func.count(DataImportModel.id)) \
-        .filter(DataImportModel.clinic_id == clinic.id) \
-        .group_by(DataImportModel.source_kind, DataImportModel.source_label).all()
-    sources = [{"kind": kind, "label": label, "sha256": None, "sheets": None, "records_count": int(total or 0),
+        .filter(DataImportModel.clinic_id == clinic.id, DataImportModel.source_kind.in_(("connector", "workbook"))) \
+        .group_by(DataImportModel.source_kind, DataImportModel.source_label, DataImportModel.connector_id).all()
+    sources = [{"kind": kind, "label": label, "connector_id": connector_id, "sha256": None, "sheets": None, "records_count": int(total or 0),
                 "imports": int(n), "last_import_at": _iso(last), "status": "Imported"}
-               for kind, label, total, last, n in rows]
+               for kind, label, connector_id, total, last, n in rows]
     if not any(s["kind"] == "workbook" for s in sources):
         sources.insert(0, {"kind": "workbook", "label": "Clinic billing workbook", "sha256": None, "sheets": None,
                            "records_count": 0, "imports": 0, "last_import_at": None, "status": "Not configured"})

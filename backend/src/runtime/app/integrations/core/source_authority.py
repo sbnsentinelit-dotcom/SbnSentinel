@@ -119,6 +119,9 @@ class ConnectorAuthorityStore:
 
         return None
 
+    def forget(self, instance_id: str) -> None:
+        self._bindings.pop(instance_id, None)
+
     def revoke(self, instance_id: str) -> None:
         binding = self.get(instance_id)
         if binding:
@@ -268,12 +271,14 @@ def clear_mock_vault() -> None:
 # Endpoint & Payload Safety
 # ─────────────────────────────────────────────────────────────────────────────
 
-def validate_endpoint_safety(url: str, allowed_hosts: Optional[List[str]] = None) -> bool:
+def validate_endpoint_safety(url: str, allowed_hosts: Optional[List[str]] = None, *, https_only: bool = False) -> bool:
     """
     Validates that endpoint URL uses secure transport (HTTPS/SFTP) and connects
     only to allowlisted hosts.
     """
     parsed = urllib.parse.urlparse(url)
+    if https_only and parsed.scheme.lower() != "https":
+        raise EndpointSecurityError("Provider endpoints require HTTPS")
     if parsed.scheme.lower() not in ("https", "sftp"):
         # Allow custom test schemes only if explicit test mock prefix
         if parsed.scheme.lower() not in ("mock", "test"):

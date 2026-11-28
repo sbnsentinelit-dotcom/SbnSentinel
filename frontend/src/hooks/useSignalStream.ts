@@ -1,3 +1,5 @@
+
+import { authStorage } from '@/utils/authStorage';
 import { useEffect, useRef } from 'react';
 import { useDispatch } from 'react-redux';
 import { addSignal, setConnectionStatus, fetchSignalSummary } from '@/store/slices/signalSlice';
@@ -11,7 +13,7 @@ export const useSignalStream = (filterParams?: { provider?: string; date_range?:
   useEffect(() => {
     const wsUrl = getBackendWsBaseUrl();
     // Browsers cannot set an Authorization header on a WebSocket; the session token goes in the query.
-    const token = typeof window !== 'undefined' ? localStorage.getItem('token') : null;
+    const token = typeof window !== 'undefined' ? authStorage().getItem('token') : null;
     if (!wsUrl || !token) return;
     const ws = new WebSocket(`${wsUrl}/api/v1/signals/ws?token=${encodeURIComponent(token)}`);
     

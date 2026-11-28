@@ -191,7 +191,8 @@ def _totals(h, clinic_id=None):
             "summary": summ.json()["total_encounters"]}
 
 
-def test_a1_every_encounter_view_uses_one_scope(two_orgs):
+def test_a1_every_encounter_view_uses_one_scope(two_orgs, platform):
+    initial = _totals(platform)
     a, b = two_orgs["A"], two_orgs["B"]
     _add_encounters({a["clinics"][0]: [100.0, 50.0], a["clinics"][1]: [25.0],
                      b["clinics"][0]: [999.0, 999.0, 999.0], b["clinics"][1]: [1.0]})
@@ -202,13 +203,25 @@ def test_a1_every_encounter_view_uses_one_scope(two_orgs):
     # a clinic of another organization is not found, in every view
     for path in ("encounters", "encounters/revenue-overview", "encounters/export", "encounters/summary-stats"):
         assert client.get(f"{API}/{path}", headers=a["h"], params={"clinic_id": b["clinics"][0]}).status_code == 404
-    # a clinic-bound role sees only its own clinic
-    staff = f"pr8staff-{_tag()}@sentinel-test.com"
-    _db_user(staff, UserRole.PRACTICE_MANAGER.value, org_id=a["org"], clinic_id=a["clinics"][0])
-    hs = _h(staff)
-    assert _totals(hs) == {"list": 2, "revenue_claims": 2, "revenue_charges": 150.0, "export": 2, "summary": 2}
-    assert client.get(f"{API}/encounters/summary-stats", headers=hs,
-                      params={"clinic_id": a["clinics"][1]}).status_code == 404
+    after = _totals(platform)
+    assert {key: after[key] - initial[key] for key in after} == {
+        "list": 7, "revenue_claims": 7, "revenue_charges": 3173.0, "export": 7, "summary": 7}
+    assert _totals(b["h"]) == {"list": 4, "revenue_claims": 4, "revenue_charges": 2998.0, "export": 4, "summary": 4}
+    for role in (UserRole.CLINIC_ADMINISTRATOR, UserRole.STAFF_USER, UserRole.OPERATIONS_MANAGER,
+                 UserRole.PRACTICE_MANAGER, UserRole.READ_ONLY_AUDITOR):
+        email = f"pr8role-{_tag()}@sentinel-test.com"
+        _db_user(email, role.value, org_id=a["org"], clinic_id=a["clinics"][0])
+        headers = _h(email)
+        if role == UserRole.READ_ONLY_AUDITOR:
+            assert _totals(headers) == whole
+        else:
+            assert _totals(headers) == {"list": 2, "revenue_claims": 2, "revenue_charges": 150.0, "export": 2, "summary": 2}
+            assert client.get(f"{API}/encounters/summary-stats", headers=headers,
+                              params={"clinic_id": a["clinics"][1]}).status_code == 404
+    empty = client.post(f"{API}/organizations", headers=platform, json={"name": "Empty " + _tag()}).json()["id"]
+    email = f"pr8empty-{_tag()}@sentinel-test.com"
+    _db_user(email, UserRole.ORGANIZATION_ADMINISTRATOR.value, org_id=empty)
+    assert set(_totals(_h(email)).values()) == {0}
 
 
 def test_a1_create_update_and_journey_stay_in_scope(two_orgs):
@@ -320,7 +333,18 @@ def _reset_link(email):
     raise AssertionError("no reset link")
 
 
-def test_a4_a_sign_in_in_the_same_second_as_the_reset_keeps_working(two_orgs):
+def test_a4_a_sign_in_in_the_same_second_as_the_reset_keeps_working(two_orgs, monkeypatch):
+    from app.core import passwords, security
+    from app.services import session_service
+    frozen = datetime.utcnow().replace(microsecond=500000)
+
+    class FrozenClock(datetime):
+        @classmethod
+        def utcnow(cls):
+            return frozen
+
+    for module in (auth_endpoints, passwords, security, session_service):
+        monkeypatch.setattr(module, "datetime", FrozenClock)
     a = two_orgs["A"]
     email = f"pr8reset-{_tag()}@sentinel-test.com"
     _db_user(email, UserRole.STAFF_USER.value, org_id=a["org"], clinic_id=a["clinics"][0])
@@ -409,7 +433,11 @@ def test_a7_every_connection_state_comes_from_a_provider_check(two_orgs, monkeyp
     def state(cid):
         return next(c for c in client.get(f"{API}/reality/health", headers=a["h"]).json() if c["id"] == cid)
 
-    assert state(_connector(clinic, "Draft"))["verification"] == "draft"
+    draft = _connector(clinic, "Draft")
+    assert state(draft)["verification"] == "draft"
+    overview = client.get(f"{API}/reality/sync-status", headers=a["h"], params={"clinic_id": clinic}).json()
+    assert not overview["configured"]
+    assert next(c for c in overview["connections"] if c["id"] == draft)["verification"] == "draft"
     registered = _connector(clinic)
     assert state(registered)["verification"] == "registered_unverified"
     for outcome, expected in (("unavailable", "registered_unverified"), ("failed", "failed"),
@@ -440,7 +468,7 @@ def test_a6_sync_live_data_needs_a_verified_connection_and_records_every_run(two
     _probe(cid, "verified")
 
     async def ok(_id):
-        return {"status": "Success", "imported_count": 7}
+        return {"status": "Success", "processed": 7}
 
     async def broken(_id):
         return {"status": "Error", "error": "Provider timed out"}
@@ -484,10 +512,10 @@ def test_a8_a_hand_typed_encounter_is_not_an_import(two_orgs):
 
 # ---------------------------------------------------------------- A9 / A10 the r2 upgrade
 
-def _load_r2():
+def _load_revision(name):
     here = os.path.dirname(__file__)
-    path = os.path.abspath(os.path.join(here, "../../alembic/versions/r2_ms001_ownership.py"))
-    spec = importlib.util.spec_from_file_location("r2_ms001_ownership_under_test", path)
+    path = os.path.abspath(os.path.join(here, f"../../alembic/versions/{name}.py"))
+    spec = importlib.util.spec_from_file_location(name + "_under_test", path)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
@@ -542,7 +570,7 @@ def _populated_r1_database(engine):
 def _upgrade_with_r2(engine):
     from alembic.migration import MigrationContext
     from alembic.operations import Operations
-    r2 = _load_r2()
+    r2 = _load_revision("r2_ms001_ownership")
     with engine.begin() as conn:
         with Operations.context(MigrationContext.configure(conn)):
             r2.upgrade()
@@ -632,7 +660,7 @@ def test_settings_first_open_from_many_requests_makes_one_row(two_orgs):
         t.start()
     for t in threads:
         t.join()
-    assert results and set(results) == {200}
+    assert results == [200] * 6
     db = SessionLocal()
     try:
         rows = db.query(SettingsModel).filter(SettingsModel.org_id == a["org"], SettingsModel.clinic_id.is_(None)).all()
@@ -677,3 +705,159 @@ def test_a_removed_role_has_no_inbox_after_a_fresh_sign_in(two_orgs):
         assert client.post(f"{API}/notifications/read-all", headers=h).status_code == 403
     else:
         assert r.status_code in (400, 403)
+
+
+def test_corrective_upgrade_preserves_event_scope_and_settings_values():
+    engine = create_engine("sqlite:///:memory:")
+    _populated_r1_database(engine)
+    with engine.begin() as db:
+        db.execute(text("UPDATE clinics SET org_id='ORG-2' WHERE id='C-CONFLICT'"))
+        db.execute(text("INSERT INTO audit_logs VALUES (3,'SECURITY:PASSWORD_CHANGE_FAILED','former@x',"
+                        "'ORG-1','C-QUIET',NULL,NULL)"))
+    _upgrade_with_r2(engine)
+    import json
+    with engine.connect() as db:
+        assert db.execute(text("SELECT org_id FROM clinics WHERE id='C-CONFLICT'")).scalar() is None
+        assert tuple(db.execute(text("SELECT org_id, clinic_id, scope_source FROM audit_logs WHERE id=3")).one()) == (
+            "ORG-1", "C-QUIET", "event")
+        backups = db.execute(text("SELECT retained_id, original_values FROM settings_duplicate_archive "
+                                  "ORDER BY original_id")).all()
+        assert [(keep, json.loads(raw)["practice_name"]) for keep, raw in backups] == [(1, "p1"), (3, "p3")]
+
+
+def test_polling_race_ends_and_audits_once(two_orgs):
+    import concurrent.futures
+    a = two_orgs["A"]
+    sid, idle = _current_session(a["h"])
+    _age_session(sid, idle + 1)
+    barrier = threading.Barrier(4)
+
+    def poll(_):
+        barrier.wait(timeout=10)
+        return client.get(f"{API}/notifications", headers=a["h"]).status_code
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        assert list(pool.map(poll, range(4))) == [401] * 4
+    assert len(_audit("SECURITY:SESSION_IDLE_TIMEOUT", target_id=sid)) == 1
+
+
+def test_quiet_chat_closes_after_sign_out(two_orgs, monkeypatch):
+    import app.api.v1.endpoints.pasme as chat
+    monkeypatch.setattr(chat, "CHAT_RECHECK_SECONDS", 0.1)
+    a = two_orgs["A"]
+    token = _token(a["admin"])
+    with client.websocket_connect(f"{API}/pasme/chat/ws/org_{a['org']}?token={token}", headers={"origin": ORIGIN}) as ws:
+        assert client.post(f"{API}/auth/logout", headers={"Authorization": f"Bearer {token}"}).status_code == 200
+        with pytest.raises(WebSocketDisconnect) as closed:
+            ws.receive_json()
+        assert closed.value.code == 1008
+
+
+def test_preference_changes_belong_to_signed_in_user(two_orgs):
+    a = two_orgs["A"]
+    email = f"prefs-{_tag()}@example.org"
+    _db_user(email, UserRole.STAFF_USER.value, org_id=a["org"], clinic_id=a["clinics"][0])
+    h = _h(email)
+    endpoint = f"{API}/notifications/preferences"
+    original = client.get(endpoint, headers=a["h"]).json()
+    changed = dict(original, notify_email=not original["notify_email"])
+    assert client.put(endpoint, headers=h, json=changed).json() == changed
+    assert client.get(endpoint, headers=h).json() == changed
+    assert client.get(endpoint, headers=a["h"]).json() == original
+
+
+def test_provider_probe_discovers_auth_and_records_scoped_proof(two_orgs, monkeypatch):
+    import httpx
+    import respx
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    monkeypatch.setattr(app_settings, "JWT_PRIVATE_KEY", key.private_bytes(
+        serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()).decode())
+    monkeypatch.setattr(app_settings, "PRACTICE_FUSION_ALLOWED_HOSTS", ["provider.example.org"])
+    origin = "https://provider.example.org"
+    a = two_orgs["A"]
+    body = {"id": "pf-check", "name": "Partner connection", "type": "EHR", "vendor_id": "practice_fusion",
+            "clinic_id": a["clinics"][1], "config": {"base_url": origin, "client_id": "approved-fixture"}}
+    with respx.mock(assert_all_called=True) as routes:
+        routes.get(origin + "/.well-known/smart-configuration").mock(
+            return_value=httpx.Response(200, json={"token_endpoint": origin + "/token"}))
+        routes.post(origin + "/token").mock(return_value=httpx.Response(200, json={
+            "access_token": "fixture", "token_type": "Bearer", "expires_in": 300,
+            "scope": "system/Patient.read system/Encounter.read system/Coverage.read"}))
+        response = client.post(f"{API}/reality/connect", headers=a["h"], json=body)
+        assert response.status_code == 201, response.text
+        assert response.json()["verification"] == "verified", response.json()
+        routes.get(origin + "/metadata").mock(return_value=httpx.Response(200, json={
+            "resourceType": "CapabilityStatement", "rest": [{"mode": "server", "resource": [{
+                "type": "Patient", "interaction": [{"code": "search-type"}]}]}]}))
+        routes.get(origin + "/Patient").mock(return_value=httpx.Response(200, json={
+            "resourceType": "Bundle", "type": "searchset", "entry": [
+                {"resource": {"resourceType": "Patient", "id": "fixture-patient", "meta": {"versionId": "1"}}}]}))
+        sync = client.post(f"{API}/reality/sync-clinic", headers=a["h"], json={"clinic_id": a["clinics"][1]})
+        assert sync.status_code == 200, sync.text
+        run = sync.json()["last_run"]
+        assert (run["status"], run["imported_count"]) == ("succeeded", 1), run
+        with SessionLocal() as db:
+            imported = db.query(DataImportModel).filter_by(run_id=run["run_id"]).one()
+            assert (imported.accepted_count, imported.clinic_id) == (1, a["clinics"][1])
+            assert db.get(ConnectorModel, imported.connector_id).status == "Healthy"
+    assert reality._imported_count({"status": "Success", "processed": 7}) == 7
+    assert reality._imported_count({"status": "Success"}) is None
+
+
+def test_two_record_workbook_is_idempotent_and_external_source_is_named(two_orgs):
+    from app.services.dubai_seed_service import import_workbook_encounters
+    a = two_orgs["A"]
+    clinic = a["clinics"][1]
+    rows = [{"encounter_id": _tag(), "patient_name": "Synthetic", "patient_ref": _tag(), "provider": "Fixture",
+             "specialty": "General", "date": "2026-11-28", "billing_status": "Pending"} for _ in range(2)]
+    with SessionLocal() as db:
+        import_workbook_encounters(db, clinic, rows)
+        import_workbook_encounters(db, clinic, rows)
+    cid = _connector(clinic)
+    view = client.get(f"{API}/clinics/{clinic}", headers=a["h"]).json()
+    workbook = next(item for item in view["data_sources"] if item["kind"] == "workbook")
+    assert (workbook["records_count"], workbook["imports"]) == (2, 1)
+    assert any(item["id"] == cid and item["name"] == "Gateway" for item in view["external_connectors"])
+
+
+def test_two_simultaneous_reset_requests_make_one_change(two_orgs):
+    from concurrent.futures import ThreadPoolExecutor
+    a = two_orgs["A"]
+    email = f"reset-race-{_tag()}@example.org"
+    _db_user(email, UserRole.STAFF_USER.value, org_id=a["org"], clinic_id=a["clinics"][0])
+    token = _reset_link(email)
+    barrier = threading.Barrier(2)
+
+    def reset(password):
+        barrier.wait(timeout=10)
+        body = {"token": token, "new_password": password, "confirm_password": password}
+        return client.post(f"{API}/auth/reset-password", json=body).status_code
+
+    passwords = ["FirstChoice123", "SecondChoice123"]
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        outcomes = list(pool.map(reset, passwords))
+    assert sorted(outcomes) == [200, 400]
+    assert _login(email, passwords[outcomes.index(200)]).status_code == 200
+
+
+def test_installed_r2_is_corrected_without_guessing_erased_history():
+    from alembic.migration import MigrationContext
+    from alembic.operations import Operations
+    engine = create_engine("sqlite:///:memory:")
+    _populated_r1_database(engine)
+    _upgrade_with_r2(engine)
+    with engine.begin() as db:
+        db.execute(text("UPDATE clinics SET org_id='ORG-2' WHERE id='C-CONFLICT'"))
+        db.execute(text("INSERT INTO audit_logs (id,action,user_system,scope_source) VALUES "
+                        "(42,'SECURITY:PASSWORD_CHANGE_FAILED','former@x','unresolved')"))
+        db.execute(text("INSERT INTO data_imports(id,clinic_id,source_kind,source_label,accepted_count,completed_at,recorded_by) "
+                        "VALUES ('old','C-QUIET','workbook','Clinic billing workbook',3,:now,:label)"),
+                   {"now": datetime.utcnow(), "label": "recorded from the workbook's encounter ids"})
+        with Operations.context(MigrationContext.configure(db)):
+            _load_revision("r3_ms001_closeout").upgrade()
+        assert db.scalar(text("SELECT org_id FROM clinics WHERE id='C-CONFLICT'")) is None
+        assert db.scalar(text("SELECT kind FROM ownership_review WHERE subject_type='audit_event' AND subject_id='42'")) == "missing_scope"
+        assert db.scalar(text("SELECT org_id FROM audit_logs WHERE id=42")) is None
+        assert db.scalar(text("SELECT source_kind FROM data_imports WHERE id='old'")) == "unverified"

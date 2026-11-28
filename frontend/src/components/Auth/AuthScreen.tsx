@@ -1,3 +1,5 @@
+
+import { clearLogin } from '@/utils/authStorage';
 import React, { useEffect, useState } from 'react';
 import { Mail, Lock, User, ArrowRight, ShieldCheck, AlertCircle, Eye, EyeOff, Building2 } from 'lucide-react';
 
@@ -13,6 +15,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onLogin }) => {
   const [otpValue, setOtpValue] = useState('');
   const [isLoading, setIsLoading] = useState(false);
   
+  const [rememberMe, setRememberMe] = useState(false);
   const [email, setEmail] = useState('');
   const [isStep2, setIsStep2] = useState(false);
   const [medicalLicense, setMedicalLicense] = useState('');
@@ -148,9 +151,11 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onLogin }) => {
         }
         
         const data = await response.json();
-        localStorage.setItem('token', data.access_token);
-        localStorage.setItem('user', JSON.stringify(data.user));
-        localStorage.setItem('userRole', data.user.role);
+        clearLogin();
+        const storage = rememberMe ? localStorage : sessionStorage;
+        storage.setItem('token', data.access_token);
+        storage.setItem('user', JSON.stringify(data.user));
+        storage.setItem('userRole', data.user.role);
         onLogin(data.user.role, data.user);
       } else {
         // Register new clinic doctor
@@ -483,6 +488,12 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onLogin }) => {
               )}
             </div>
 
+            {isLogin && !isForgotPassword && !isInviteMode && (
+              <label className="flex items-center gap-2 text-sm text-white/80">
+                <input type="checkbox" checked={rememberMe} onChange={e => setRememberMe(e.target.checked)} />
+                Remember me on this device
+              </label>
+            )}
             <button 
               type="submit"
               disabled={isLoading}

@@ -89,11 +89,16 @@ def clinic():
     ensure_rooms(db, clinic_id)
     db.commit()
     db.close()
+    from app.models.clinic import ClinicModel
+    with SessionLocal() as owner_db:
+        owner_db.add(ClinicModel(id=clinic_id, name="Fixture clinic", org_id="ORG-PF"))
+        owner_db.commit()
     yield clinic_id
     app.dependency_overrides.clear()
     db = SessionLocal()
     for model in (VisitEventModel, PatientFlowActionModel, ClinicRoomModel, EncounterModel):
         db.query(model).filter(model.clinic_id == clinic_id).delete()
+    db.query(ClinicModel).filter_by(id=clinic_id).delete()
     db.commit()
     db.close()
 

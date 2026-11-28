@@ -1,3 +1,5 @@
+
+import { authStorage, clearLogin } from '@/utils/authStorage';
 export class ApiError extends Error {
   public status: number;
   public data: any;
@@ -20,7 +22,7 @@ export class ApiError extends Error {
 }
 
 export const fetchWithAuth = async (url: string | URL, options: RequestInit = {}) => {
-  const token = localStorage.getItem('token');
+  const token = authStorage().getItem('token');
   const API = process.env.NEXT_PUBLIC_BACKEND_URL || '';
   
   // Resolve URL and safely strip accidental undefined prefix
@@ -59,8 +61,7 @@ export const fetchWithAuth = async (url: string | URL, options: RequestInit = {}
       const message = signOutMessage(body?.detail);
       if (message) sessionStorage.setItem(SIGNOUT_REASON_KEY, message);
     } catch { /* no reason to show */ }
-    localStorage.removeItem('token');
-    localStorage.removeItem('user');
+    clearLogin();
     window.location.href = '/'; // Redirect to login
   }
   

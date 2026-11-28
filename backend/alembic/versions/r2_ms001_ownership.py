@@ -125,8 +125,9 @@ def _reconcile_clinics(bind, insp, now):
         mapped = explicit.get(cid, set())
         seen = activity(cid)
         if current:
-            if mapped and mapped != {current}:
-                _review(bind, cid, "conflict", f"owner {current}; org_clinics says {sorted(mapped)}", now)
+            if (mapped and mapped != {current}) or (seen and seen != {current}):
+                _review(bind, cid, "conflict", f"owner {current}; mappings {sorted(mapped)}; activity {sorted(seen)}", now)
+                bind.execute(sa.text("UPDATE clinics SET org_id = NULL WHERE id = :id"), {"id": cid})
             continue
         if len(mapped) == 1:
             owner = next(iter(mapped))
@@ -153,7 +154,8 @@ def _audit_scope(bind, insp):
         op.add_column("audit_logs", sa.Column("scope_source", sa.String(16), nullable=True))
     # Rows written by the MS-001 audit writer name their subject: their scope was recorded at the time.
     bind.execute(sa.text("UPDATE audit_logs SET scope_source = 'event' "
-                         "WHERE scope_source IS NULL AND target_type IS NOT NULL"))
+                         "WHERE scope_source IS NULL AND (target_type IS NOT NULL OR (org_id IS NOT NULL AND "
+                         "action IN ('SECURITY:PASSWORD_CHANGE_FAILED', 'SECURITY:FAILED_LOGIN_ORG_SUSPENDED')))"))
     # Everything older has no event-time evidence of its scope (an earlier r1 copied today's account).
     bind.execute(sa.text("UPDATE audit_logs SET org_id = NULL, clinic_id = NULL, scope_source = 'unresolved' "
                          "WHERE scope_source IS NULL"))
@@ -162,17 +164,29 @@ def _audit_scope(bind, insp):
 def _settings_unique(bind, insp):
     if not insp.has_table("settings"):
         return
-    # Merge duplicates: keep the oldest row of each scope.
-    for org_id, keep in bind.execute(sa.text(
-            "SELECT org_id, MIN(id) FROM settings WHERE clinic_id IS NULL AND org_id IS NOT NULL "
-            "GROUP BY org_id HAVING COUNT(*) > 1")).fetchall():
-        bind.execute(sa.text("DELETE FROM settings WHERE org_id = :o AND clinic_id IS NULL AND id <> :k"),
-                     {"o": org_id, "k": keep})
-    for org_id, clinic_id, keep in bind.execute(sa.text(
-            "SELECT org_id, clinic_id, MIN(id) FROM settings WHERE clinic_id IS NOT NULL "
-            "GROUP BY org_id, clinic_id HAVING COUNT(*) > 1")).fetchall():
-        bind.execute(sa.text("DELETE FROM settings WHERE org_id = :o AND clinic_id = :c AND id <> :k"),
-                     {"o": org_id, "c": clinic_id, "k": keep})
+    # Keep the active scope unique and retain the complete superseded configuration for review.
+    if not insp.has_table("settings_duplicate_archive"):
+        op.create_table("settings_duplicate_archive",
+                        sa.Column("original_id", sa.Integer(), primary_key=True),
+                        sa.Column("retained_id", sa.Integer(), nullable=False),
+                        sa.Column("original_values", sa.JSON(), nullable=False))
+    metadata = sa.MetaData()
+    settings = sa.Table("settings", metadata, autoload_with=bind)
+    archive = sa.Table("settings_duplicate_archive", metadata, autoload_with=bind)
+    scopes = bind.execute(sa.select(settings.c.org_id, settings.c.clinic_id, sa.func.min(settings.c.id))
+                          .where(settings.c.org_id.is_not(None)).group_by(settings.c.org_id, settings.c.clinic_id)
+                          .having(sa.func.count() > 1)).all()
+    for org_id, clinic_id, keep in scopes:
+        duplicates = sa.select(settings).where(settings.c.org_id == org_id,
+                                               settings.c.clinic_id == clinic_id, settings.c.id != keep)
+        for row in bind.execute(duplicates).mappings().all():
+            bind.execute(archive.insert().values(original_id=row["id"], retained_id=keep, original_values=dict(row)))
+            bind.execute(sa.text("INSERT INTO ownership_review "
+                                 "(subject_type, subject_id, kind, detail, created_at) "
+                                 "VALUES ('settings_copy', :id, 'duplicate', :detail, :now)"),
+                         {"id": str(row["id"]), "detail": f"Full settings row archived; retained row {keep}",
+                          "now": datetime.utcnow()})
+            bind.execute(settings.delete().where(settings.c.id == row["id"]))
     have = {i["name"] for i in insp.get_indexes("settings")}
     if "uq_settings_org_scope" not in have:
         op.create_index("uq_settings_org_scope", "settings", ["org_id"], unique=True,
@@ -217,6 +231,13 @@ def downgrade() -> None:
         for name in _SETTINGS_INDEXES:
             if name in have:
                 op.drop_index(name, table_name="settings")
+    if insp.has_table("settings_duplicate_archive"):
+        metadata = sa.MetaData()
+        settings = sa.Table("settings", metadata, autoload_with=bind)
+        archive = sa.Table("settings_duplicate_archive", metadata, autoload_with=bind)
+        for original in bind.execute(sa.select(archive.c.original_values)).scalars():
+            bind.execute(settings.insert().values(**original))
+        op.drop_table("settings_duplicate_archive")
     for name in ("ownership_review", "data_imports", "connector_sync_runs", "connector_probes"):
         if insp.has_table(name):
             op.drop_table(name)

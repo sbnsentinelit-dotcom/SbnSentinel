@@ -1,3 +1,5 @@
+
+import { authStorage } from '@/utils/authStorage';
 /**
  * MS-001: the server ends a session after SESSION_IDLE_TIMEOUT_MINUTES without user activity. Ordinary
  * requests (polling the bell, loading a page) never extend it; only POST /auth/activity does. While the
@@ -22,7 +24,7 @@ export function startSessionHeartbeat(ping?: () => Promise<unknown>): () => void
   const timer = window.setInterval(() => {
     const now = Date.now();
     const activeSinceLastPing = lastActivity > lastPing;
-    if (!localStorage.getItem('token') || !activeSinceLastPing || now - lastPing < HEARTBEAT_EVERY_MS) return;
+    if (!authStorage().getItem('token') || !activeSinceLastPing || now - lastPing < HEARTBEAT_EVERY_MS) return;
     lastPing = now;
     send().catch(() => { /* a 401 is handled by fetchWithAuth (sign-in screen with the reason) */ });
   }, 15_000);

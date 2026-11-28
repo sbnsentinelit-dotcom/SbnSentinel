@@ -17,7 +17,7 @@ class PracticeFusionAdapter(IntegrationAdapter):
     """
     Thin adapter for Practice Fusion FHIR.
     Relies on shared FHIR behaviors, auth, and transport layers.
-    All configuration must be present — no guessed defaults.
+    All configuration must be present â€” no guessed defaults.
     SMART discovery drives the token endpoint at runtime.
     Iterates over manifest-enabled resources gated by CapabilitySnapshot.
     """
@@ -49,6 +49,24 @@ class PracticeFusionAdapter(IntegrationAdapter):
 
     async def _resolve_base_url(self) -> str:
         return self._base_url.rstrip("/")
+
+    async def prepare_auth(self):
+        """Discover the token service and build the same authentication for verification and sync."""
+        from app.integrations.fhir.discovery import SmartDiscovery
+        from app.integrations.core.source_authority import validate_endpoint_safety
+        from app.core.config import settings
+
+        base_url = await self._resolve_base_url()
+        if self.config.get("_registered_connection"):
+            validate_endpoint_safety(base_url, settings.PRACTICE_FUSION_ALLOWED_HOSTS, https_only=True)
+        endpoint = await SmartDiscovery(base_url).get_token_endpoint()
+        if self.config.get("_registered_connection"):
+            validate_endpoint_safety(endpoint, settings.PRACTICE_FUSION_ALLOWED_HOSTS, https_only=True)
+        self.auth = self.manifest.build_auth(config=self.config, token_endpoint=endpoint)
+
+    async def probe(self):
+        await self.prepare_auth()
+        return await self.auth.authenticate()
 
     async def get_capability_statement(self) -> "CapabilitySnapshot":
         """
@@ -99,7 +117,6 @@ class PracticeFusionAdapter(IntegrationAdapter):
         3. Iterate manifest-enabled resources, gated by capability + mapper.
         4. Commit cursor only after durable persistence succeeds.
         """
-        from app.integrations.fhir.discovery import SmartDiscovery
         from app.integrations.fhir.bundle_pager import BundlePager
         from app.integrations.core.transport import HttpTransport
         from app.services.cursor_store import cursor_store, parse_fhir_instant
@@ -107,18 +124,7 @@ class PracticeFusionAdapter(IntegrationAdapter):
 
         base_url = await self._resolve_base_url()
 
-        # Step 1: Resolve token_endpoint from SMART discovery
-        discovery = SmartDiscovery(base_url)
-        token_endpoint = await discovery.get_token_endpoint()
-
-        # Build auth via manifest factory AFTER SMART discovery has resolved endpoint.
-        # This is the clean production sequence:
-        #   Registry.create() -> adapter (no auth yet)
-        #   adapter.sync() -> SMART discovery -> manifest.build_auth() -> token exchange
-        self.auth = self.manifest.build_auth(
-            config=self.config,
-            token_endpoint=token_endpoint,
-        )
+        await self.prepare_auth()
 
         # Step 2: Fetch capability snapshot
         capabilities = await self.get_capability_statement()

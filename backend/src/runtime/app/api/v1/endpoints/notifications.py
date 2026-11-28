@@ -4,13 +4,14 @@ from datetime import datetime
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException
+from pydantic import BaseModel, Field
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_user
 from app.core.access import CLINIC_BOUND, is_platform, require_clinic, require_org, role_of
 from app.db.database import get_db
-from app.models.identity import NotificationReadModel
+from app.models.identity import NotificationReadModel, UserNotificationPreferences
 from app.models.signal import SignalModel
 from app.models.user import User
 
@@ -28,7 +29,7 @@ def _scoped(db: Session, user: User):
         return q
     q = q.filter(SignalModel.org_id == require_org(user))
     if role_of(user) in CLINIC_BOUND:
-        q = q.filter(SignalModel.clinic_id == require_clinic(user))
+        q = q.filter(SignalModel.clinic_id == require_clinic(user, db))
     return q
 
 
@@ -110,3 +111,42 @@ def mark_all_read(db: Session = Depends(get_db), current_user: User = Depends(ge
             added += 1
     db.commit()
     return {"marked": added}
+
+
+class NotificationPreferences(BaseModel):
+    notify_sms: bool = True
+    notify_email: bool = False
+    notify_desktop: bool = True
+    notify_copay: bool = True
+    reminder_interval: str = Field(default="24h", min_length=1, max_length=40)
+
+
+@router.get("/preferences", response_model=NotificationPreferences)
+def get_preferences(db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    from app.models.settings import SettingsModel
+    _scoped(db, current_user)
+    row = db.get(UserNotificationPreferences, current_user.id)
+    if row is None and current_user.org_id:
+        q = db.query(SettingsModel).filter_by(org_id=current_user.org_id)
+        row = q.filter_by(clinic_id=current_user.clinic_id).first() or q.filter_by(clinic_id=None).first()
+    if row is None:
+        return NotificationPreferences()
+    return {k: getattr(row, k) for k in NotificationPreferences.model_fields if getattr(row, k) is not None}
+
+
+@router.put("/preferences", response_model=NotificationPreferences)
+def save_preferences(payload: NotificationPreferences, db: Session = Depends(get_db),
+                     current_user: User = Depends(get_current_user)):
+    from app.core.access import record
+    _scoped(db, current_user)
+    if db.get_bind().dialect.name == "postgresql":
+        from sqlalchemy.dialects.postgresql import insert
+    else:
+        from sqlalchemy.dialects.sqlite import insert
+    values = payload.model_dump()
+    stmt = insert(UserNotificationPreferences).values(user_id=current_user.id, **values)
+    db.execute(stmt.on_conflict_do_update(index_elements=["user_id"], set_=values))
+    record(db, current_user, "NOTIFICATION_PREFERENCES_UPDATED", "Notifications",
+           target_type="user", target_id=current_user.id)
+    db.commit()
+    return payload

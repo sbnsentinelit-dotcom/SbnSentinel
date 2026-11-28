@@ -29,7 +29,7 @@ _SETTING_FIELDS = tuple(SettingsUpdate.model_fields.keys())
 def _owner(db: Session, user: User, org_id: Optional[str], clinic_id: Optional[str]):
     """(org_id, clinic_id) of the configuration this caller reads or writes."""
     if role_of(user) in CLINIC_BOUND:
-        own = require_clinic(user)
+        own = require_clinic(user, db)
         if clinic_id and clinic_id != own:
             raise HTTPException(status_code=403, detail="Cross-scope access denied")
         return require_org(user), own
@@ -153,7 +153,7 @@ def get_team_members(org_id: Optional[str] = None, db: Session = Depends(get_db)
     else:
         query = query.filter(User.org_id == target_org(current_user, org_id))
         if role_of(current_user) == UserRole.CLINIC_ADMINISTRATOR.value:
-            query = query.filter(User.clinic_id == require_clinic(current_user))
+            query = query.filter(User.clinic_id == require_clinic(current_user, db))
     return [_member(db, u) for u in query.order_by(User.id).all()]
 
 
@@ -163,7 +163,7 @@ def _clinic_for_role(db: Session, actor: User, role: str, org: str, clinic_id: O
     if role in ORG_WIDE or role == UserRole.ORGANIZATION_ADMINISTRATOR.value:
         return None
     if role_of(actor) == UserRole.CLINIC_ADMINISTRATOR.value:
-        own = require_clinic(actor)
+        own = require_clinic(actor, db)
         if clinic_id and clinic_id != own:
             raise HTTPException(status_code=403, detail="You can only assign users to your own clinic")
         return own

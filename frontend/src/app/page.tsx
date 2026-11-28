@@ -1,4 +1,6 @@
 'use client';
+import { authStorage } from '@/utils/authStorage';
+
 import React, { useEffect, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { AuthScreen } from '@/components/Auth/AuthScreen';
@@ -10,8 +12,8 @@ export default function RootPage() {
   const [isLoading, setIsLoading] = useState(true);
 
   useEffect(() => {
-    const token = localStorage.getItem('token');
-    const role = localStorage.getItem('userRole');
+    const token = authStorage().getItem('token');
+    const role = authStorage().getItem('userRole');
     const params = new URLSearchParams(window.location.search);
 
     // An invitation or password-reset link is for the person it was sent to: whoever is signed in
