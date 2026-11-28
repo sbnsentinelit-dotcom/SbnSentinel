@@ -90,17 +90,22 @@ describe('PR #8 screens', () => {
   });
 
   test('Synced Encounters shows the last successful recorded sync, even after a failed one', async () => {
-    const success = { run_id: 'R-1', status: 'succeeded', finished_at: '2026-11-28T09:00:00Z', imported_count: 12, error: null };
+    const run = { run_id: 'R-1', status: 'succeeded', finished_at: '2026-11-28T09:00:00Z', imported_count: 12, error: null };
+    const success = { operation_id: 'OP-1', status: 'succeeded', finished_at: '2026-11-28T09:00:00Z', connections: 1,
+      succeeded: 1, failed: 0, imported_total: 12, runs: [run] };
     install((url, method) => {
       if (url.endsWith('/api/v1/clinics')) return json([{ id: 'C-1', name: 'Clinic One', status: 'Active' }]);
       if (url.includes('/api/v1/reality/sync-status')) {
         return json({ clinic_id: 'C-1', configured: true, connections: [{ verification: 'verified' }],
-          last_run: success, last_success: success });
+          last_run: run, last_success: run, last_operation: success, last_successful_operation: success });
       }
       if (url.endsWith('/api/v1/reality/sync-clinic') && method === 'POST') {
-        const failed = { run_id: 'R-2', status: 'failed', finished_at: '2026-11-28T10:00:00Z', imported_count: null, error: 'Provider timed out' };
-        return json({ runs: [failed], clinic_id: 'C-1', configured: true, connections: [{ verification: 'verified' }],
-          last_run: failed, last_success: success });
+        const failedRun = { run_id: 'R-2', status: 'failed', finished_at: '2026-11-28T10:00:00Z', imported_count: null, error: 'Provider timed out' };
+        const failedOp = { operation_id: 'OP-2', status: 'failed', finished_at: '2026-11-28T10:00:00Z', connections: 1,
+          succeeded: 0, failed: 1, imported_total: 0, runs: [failedRun] };
+        return json({ operation: failedOp, runs: [failedRun], clinic_id: 'C-1', configured: true,
+          connections: [{ verification: 'verified' }], last_run: failedRun, last_success: run,
+          last_operation: failedOp, last_successful_operation: success });
       }
       return undefined;
     });
@@ -110,6 +115,70 @@ describe('PR #8 screens', () => {
     await act(async () => { fireEvent.click(screen.getByText('Sync Live Data')); });
     expect(await screen.findByText(/Sync failed: Provider timed out/)).toBeTruthy();
     expect(screen.getByText('12 Records')).toBeTruthy();
+  });
+
+  // PR #8 re-audit A6: one action with two connections (3 + 5) shows 8 in the message and on the card,
+  // immediately and after a refresh, with both runs named.
+  test('one sync action with two connections shows one total in the message and on the card', async () => {
+    const runs = [
+      { run_id: 'R-A', status: 'succeeded', finished_at: '2026-11-28T09:00:01Z', imported_count: 3, error: null, operation_id: 'OP-8' },
+      { run_id: 'R-B', status: 'succeeded', finished_at: '2026-11-28T09:00:02Z', imported_count: 5, error: null, operation_id: 'OP-8' },
+    ];
+    const op = { operation_id: 'OP-8', status: 'succeeded', finished_at: '2026-11-28T09:00:02Z', connections: 2,
+      succeeded: 2, failed: 0, imported_total: 8, runs };
+    let synced = false;
+    install((url, method) => {
+      if (url.endsWith('/api/v1/clinics')) return json([{ id: 'C-1', name: 'Clinic One', status: 'Active' }]);
+      const status = { clinic_id: 'C-1', configured: true, connections: [{ verification: 'verified' }, { verification: 'verified' }],
+        last_run: synced ? runs[1] : null, last_success: synced ? runs[1] : null,
+        last_operation: synced ? op : null, last_successful_operation: synced ? op : null };
+      if (url.includes('/api/v1/reality/sync-status')) return json(status);
+      if (url.endsWith('/api/v1/reality/sync-clinic') && method === 'POST') {
+        synced = true;
+        return json({ operation: op, runs, ...status, last_run: runs[1], last_success: runs[1], last_operation: op,
+          last_successful_operation: op });
+      }
+      return undefined;
+    });
+    const view = render(<SettingsView activeMenuProp="integrations" />);
+    await waitFor(() => expect(calls.some(c => c.url.includes('/reality/sync-status?clinic_id=C-1'))).toBe(true));
+    expect(await screen.findByText('Not synced')).toBeTruthy();
+    await act(async () => { fireEvent.click(screen.getByText('Sync Live Data')); });
+    expect(await screen.findByText(/Sync complete: 8 record\(s\) imported\./)).toBeTruthy();
+    expect(screen.getByText('8 Records')).toBeTruthy();
+    expect(screen.getByText(/run R-A succeeded \(3\).*run R-B succeeded \(5\)/)).toBeTruthy();
+    view.unmount();                                                      // refresh: the card reads the server again
+    render(<SettingsView activeMenuProp="integrations" />);
+    expect(await screen.findByText('8 Records')).toBeTruthy();
+    expect(screen.queryByText('5 Records')).toBeNull();
+  });
+
+  test('a sync action where one connection fails says so in the message and on the card', async () => {
+    const runs = [
+      { run_id: 'R-A', status: 'succeeded', finished_at: '2026-11-28T09:00:01Z', imported_count: 3, error: null },
+      { run_id: 'R-B', status: 'failed', finished_at: '2026-11-28T09:00:02Z', imported_count: null, error: 'Provider timed out' },
+    ];
+    const op = { operation_id: 'OP-3', status: 'partial', finished_at: '2026-11-28T09:00:02Z', connections: 2,
+      succeeded: 1, failed: 1, imported_total: 3, runs };
+    install((url, method) => {
+      if (url.endsWith('/api/v1/clinics')) return json([{ id: 'C-1', name: 'Clinic One', status: 'Active' }]);
+      if (url.includes('/api/v1/reality/sync-status')) {
+        return json({ clinic_id: 'C-1', configured: true, connections: [{ verification: 'verified' }], last_run: null,
+          last_success: null, last_operation: null, last_successful_operation: null });
+      }
+      if (url.endsWith('/api/v1/reality/sync-clinic') && method === 'POST') {
+        return json({ operation: op, runs, clinic_id: 'C-1', configured: true, connections: [{ verification: 'verified' }],
+          last_run: runs[1], last_success: runs[0], last_operation: op, last_successful_operation: op });
+      }
+      return undefined;
+    });
+    render(<SettingsView activeMenuProp="integrations" />);
+    await waitFor(() => expect(calls.some(c => c.url.includes('/reality/sync-status?clinic_id=C-1'))).toBe(true));
+    expect(await screen.findByText('Not synced')).toBeTruthy();
+    await act(async () => { fireEvent.click(screen.getByText('Sync Live Data')); });
+    expect(await screen.findByText(/Sync partly complete: 3 record\(s\) imported; 1 of 2 connection\(s\) failed: Provider timed out/)).toBeTruthy();
+    expect(screen.getByText('3 Records')).toBeTruthy();
+    expect(screen.getByText(/1 of 2 connections failed/)).toBeTruthy();
   });
 
   test('the Platform Administrator edits an organization name and time zone', async () => {
@@ -191,3 +260,87 @@ test('draft and registration carry the clinic selected in a two-clinic organizat
   expect(registrations.map(c => c.body.clinic_id)).toEqual(['c2', 'c2']);
   expect(registrations[0].body.status).toBe('Draft');
 });
+
+describe('PR #8 re-audit A2: the screen follows the server idle rule', () => {
+  const policy = (deadlineInMs: number, heartbeat = 15) => {
+    const now = Date.now();
+    return { idle_timeout_seconds: 60, heartbeat_seconds: heartbeat, server_time: new Date(now).toISOString(),
+      idle_deadline_at: new Date(now + deadlineInMs).toISOString(), last_activity_at: new Date(now).toISOString() };
+  };
+
+  test('typing on a one-minute policy is reported every 15 s and the session stays open', async () => {
+    vi.useFakeTimers();
+    try {
+      install(url => {
+        if (url.endsWith('/api/v1/auth/session') || url.endsWith('/api/v1/auth/activity')) return json(policy(60_000));
+        return undefined;
+      });
+      const stop = startSessionHeartbeat();
+      await vi.advanceTimersByTimeAsync(100);
+      for (let group = 0; group < 7; group++) {                 // seven groups of keystrokes, 9 s apart
+        await vi.advanceTimersByTimeAsync(9_000);
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'a' }));
+      }
+      await vi.advanceTimersByTimeAsync(1_000);
+      stop();
+      const reports = calls.filter(c => c.url.endsWith('/api/v1/auth/activity'));
+      expect(reports.length).toBeGreaterThanOrEqual(3);          // 63 s of typing, one report per 15 s at most
+      expect(reports.length).toBeLessThanOrEqual(5);
+      expect(localStorage.getItem('token')).toBe('tkn');         // never signed out
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test('an untouched screen asks the server at the deadline and opens sign-in on its answer', async () => {
+    vi.useFakeTimers();
+    const assigned: string[] = [];
+    const original = window.location;
+    Object.defineProperty(window, 'location', { configurable: true,
+      value: { ...original, origin: original.origin, set href(v: string) { assigned.push(v); }, get href() { return original.href; } } });
+    try {
+      let reads = 0;
+      install(url => {
+        if (url.endsWith('/api/v1/auth/session')) {
+          reads++;
+          return reads === 1 ? json(policy(60_000)) : json({ detail: 'Session ended (idle_timeout)' }, 401);
+        }
+        return undefined;
+      });
+      const stop = startSessionHeartbeat();
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(reads).toBe(1);                                    // nothing before the deadline
+      await vi.advanceTimersByTimeAsync(36_000);
+      stop();
+      expect(reads).toBe(2);                                    // one check once the deadline passed
+      expect(assigned).toEqual(['/']);                          // to the sign-in screen, no click needed
+      expect(localStorage.getItem('token')).toBeNull();         // protected state cleared
+      expect(sessionStorage.getItem('signout_reason')).toMatch(/period without activity/);
+      expect(calls.some(c => c.url.endsWith('/api/v1/auth/activity'))).toBe(false);
+    } finally {
+      Object.defineProperty(window, 'location', { configurable: true, value: original });
+      vi.useRealTimers();
+    }
+  });
+
+  test('a tab that comes back after the deadline checks at once', async () => {
+    vi.useFakeTimers();
+    try {
+      let reads = 0;
+      install(url => {
+        if (url.endsWith('/api/v1/auth/session')) { reads++; return json(policy(reads === 1 ? 5_000 : 60_000)); }
+        return undefined;
+      });
+      const stop = startSessionHeartbeat();
+      await vi.advanceTimersByTimeAsync(100);
+      vi.setSystemTime(Date.now() + 10 * 60_000);              // a suspended tab: timers did not run
+      document.dispatchEvent(new Event('visibilitychange'));
+      await vi.advanceTimersByTimeAsync(10);
+      stop();
+      expect(reads).toBe(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+

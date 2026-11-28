@@ -1,9 +1,13 @@
-from sqlalchemy import Column, String, Float, JSON
+from sqlalchemy import Column, String, Float, JSON, Index, text
 from app.db.database import Base
 
 
 class EncounterModel(Base):
     __tablename__ = "encounters"
+    __table_args__ = (
+        Index("uq_encounters_clinic_source", "clinic_id", "source_kind", "source_id", unique=True,
+              sqlite_where=text("source_id IS NOT NULL"), postgresql_where=text("source_id IS NOT NULL")),
+    )
 
     id = Column(String, primary_key=True, index=True)
     # Historically holds the patient's display name (patient_name reads it). The patient's stable
@@ -31,6 +35,10 @@ class EncounterModel(Base):
     cpt_code = Column(String, nullable=True)
     billing_amount = Column(Float, nullable=True)
     denial_reason = Column(String, nullable=True)  # e.g. "Coverage Expired", "Invalid CPT Code"
+    # Where an imported encounter came from (PR #8 re-audit, A8): the source system and that system's own
+    # visit id. Unique per clinic and source, so two clinics may use the same local ids.
+    source_kind = Column(String, nullable=True)    # workbook | connector; None for encounters typed in
+    source_id = Column(String, nullable=True)
 
     @property
     def patient_name(self) -> str:

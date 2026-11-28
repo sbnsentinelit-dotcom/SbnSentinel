@@ -108,36 +108,98 @@ def ensure_demo_organization(db: Session):
     return org
 
 
-def import_workbook_encounters(db: Session, clinic_id: str, workbook_rows):
-    """Persist new encounters and their completed workbook import in the same transaction."""
-    existing_enc_ids = {e.id for e in db.query(EncounterModel.id).all()}
-    encounters_data = []  # encounters that have a claim, in claim order (CLM2026000001 is the first)
-    imported_now = 0
+# Fields a source system fixes for a visit. A replay that differs here is a changed source row: it is
+# never written over the stored encounter; it is listed for review (PR #8 re-audit, A8).
+_SOURCE_FIELDS = (("patient_ref", "patient_ref"), ("date", "date"), ("provider", "provider_id"),
+                  ("cpt_code", "cpt_code"), ("billed_amount", "billing_amount"))
+
+
+def _source_differences(row, encounter):
+    out = []
+    for src, col in _SOURCE_FIELDS:
+        a, b = row.get(src), getattr(encounter, col)
+        if isinstance(a, (int, float)) or isinstance(b, (int, float)):
+            same = a is not None and b is not None and abs(float(a) - float(b)) < 0.005 or (a is None and b is None)
+        else:
+            same = (a or None) == (b or None)
+        if not same:
+            out.append(f"{col}: {b!r} -> {a!r}")
+    return out
+
+
+def import_workbook(db: Session, clinic_id: str, workbook_rows, source_kind: str = "workbook") -> dict:
+    """Import a clinic's workbook visits. The workbook's own visit id is kept as the encounter's source_id,
+    unique per clinic and source, so two clinics may use the same local ids (PR #8 re-audit, A8).
+
+    Each row is one of:
+      new       stored; the internal id is the local id, or "<clinic>-<local id>" when another clinic's
+                encounter already uses that id;
+      repeat    the same visit is already stored for this clinic (nothing written). An encounter stored
+                before source ids existed (same clinic, same id, the same fixed fields) is recognised as
+                this visit and given its source id;
+      changed   the clinic already has this visit but the source now differs in a fixed field: the stored
+                encounter is kept as it is and the row is listed in ownership_review (encounter_source,
+                changed_row) with the differences, for a person to decide;
+      collision the clinic has a different encounter under the same id and no source (typed in, or
+                changed since): nothing is written, the row is listed (encounter_source, collision).
+    Rows are never silently skipped, and a replay never creates a second copy of a visit. New encounters
+    and their import record are written in one transaction."""
+    from app.models.integration_evidence import DataImportModel, OwnershipReviewModel
+    stored = {e.source_id: e for e in db.query(EncounterModel).filter(
+        EncounterModel.clinic_id == clinic_id, EncounterModel.source_kind == source_kind,
+        EncounterModel.source_id.isnot(None))}
+    legacy_rows = {e.id: e for e in db.query(EncounterModel).filter(EncounterModel.clinic_id == clinic_id,
+                                                                    EncounterModel.source_id.is_(None))}
+    result = {"accepted": 0, "repeats": 0, "changed": [], "collisions": [], "renamed": {}, "encounters_data": []}
+    taken = set()
+
+    def listed(local_id, kind, detail):
+        subject = f"{clinic_id}:{local_id}"[:255]
+        if db.query(OwnershipReviewModel).filter_by(subject_type="encounter_source", subject_id=subject,
+                                                    resolved_at=None).first() is None:
+            db.add(OwnershipReviewModel(subject_type="encounter_source", subject_id=subject, kind=kind, detail=detail))
 
     for w in workbook_rows:
-        enc_id = w["encounter_id"]
+        local_id = str(w["encounter_id"])
         diagnosis = (f"{w['diagnosis_code']} - {w['diagnosis_description']}"
                      if w.get("diagnosis_code") else w.get("diagnosis_description"))
         cancelled = w.get("status") == "Cancelled"
-        if w.get("billing_status") in ("Paid", "Claim Denied", "Billed"):
-            encounters_data.append({
-                "id": enc_id,
-                "patient_name": w["patient_name"],
-                "patient_id": w["patient_ref"],
-                "payer": w.get("payer") or "Self Pay",
-                "provider": w["provider"],
-                "specialty": w.get("specialty"),
-                "date": w["date"],
-                "diagnosis": diagnosis,
-                "cpt_code": w.get("cpt_code"),
-                "billed_amt": w.get("billed_amount") or 0.0,
-                "billing_status": w["billing_status"],
-                "denial_reason": w.get("denial_reason"),
-            })
-
-        if enc_id not in existing_enc_ids:
+        existing = stored.get(local_id)
+        legacy = legacy_rows.get(local_id) if existing is None else None
+        if legacy is not None:
+            # Stored before source ids existed: the same clinic and id. It is this visit only if the fixed
+            # fields agree; otherwise it is a different encounter under the same id (a collision).
+            differences = _source_differences(w, legacy)
+            if differences:
+                result["collisions"].append(local_id)
+                listed(local_id, "collision", f"encounter {legacy.id} already exists in this clinic without a "
+                                              f"source and differs: " + "; ".join(differences))
+                continue
+            legacy.source_kind, legacy.source_id = source_kind, local_id
+            legacy_rows.pop(local_id)
+            stored[local_id] = existing = legacy
+        if existing is not None:
+            differences = _source_differences(w, existing)
+            if differences:
+                result["changed"].append(local_id)
+                listed(local_id, "changed_row", f"{source_kind} row differs from stored encounter {existing.id}: "
+                       + "; ".join(differences))
+            else:
+                result["repeats"] += 1
+            internal_id = existing.id
+        else:
+            internal_id = local_id
+            if internal_id in taken or db.get(EncounterModel, internal_id) is not None:
+                internal_id = f"{clinic_id}-{local_id}"
+                n = 2
+                while internal_id in taken or db.get(EncounterModel, internal_id) is not None:
+                    internal_id = f"{clinic_id}-{local_id}-{n}"
+                    n += 1
+                result["renamed"][local_id] = internal_id
             encounter = EncounterModel(
-                id=enc_id,
+                id=internal_id,
+                source_kind=source_kind,
+                source_id=local_id,
                 patient_id=w["patient_name"],
                 patient_ref=w["patient_ref"],
                 mrn=w.get("mrn"),
@@ -164,17 +226,38 @@ def import_workbook_encounters(db: Session, clinic_id: str, workbook_rows):
                 denial_reason=w.get("denial_reason"),
             )
             db.add(encounter)
-            existing_enc_ids.add(enc_id)
-            imported_now += 1
+            stored[local_id] = encounter
+            taken.add(internal_id)
+            result["accepted"] += 1
 
-    if imported_now:
-        from app.models.integration_evidence import DataImportModel
-        db.add(DataImportModel(clinic_id=clinic_id, source_kind="workbook", source_label="Clinic billing workbook",
-                               accepted_count=imported_now, completed_at=datetime.utcnow(),
+        if w.get("billing_status") in ("Paid", "Claim Denied", "Billed"):
+            result["encounters_data"].append({
+                "id": internal_id,
+                "patient_name": w["patient_name"],
+                "patient_id": w["patient_ref"],
+                "payer": w.get("payer") or "Self Pay",
+                "provider": w["provider"],
+                "specialty": w.get("specialty"),
+                "date": w["date"],
+                "diagnosis": diagnosis,
+                "cpt_code": w.get("cpt_code"),
+                "billed_amt": w.get("billed_amount") or 0.0,
+                "billing_status": w["billing_status"],
+                "denial_reason": w.get("denial_reason"),
+            })
+
+    if result["accepted"]:
+        db.add(DataImportModel(clinic_id=clinic_id, source_kind=source_kind, source_label="Clinic billing workbook",
+                               accepted_count=result["accepted"], completed_at=datetime.utcnow(),
                                recorded_by="workbook import"))
     db.commit()
+    return result
 
-    return encounters_data
+
+def import_workbook_encounters(db: Session, clinic_id: str, workbook_rows):
+    """Persist new encounters and their completed workbook import in the same transaction; returns the
+    encounters that have a claim (with their internal ids), in workbook order. See import_workbook."""
+    return import_workbook(db, clinic_id, workbook_rows)["encounters_data"]
 
 
 def seed_dubai_data(db: Session):

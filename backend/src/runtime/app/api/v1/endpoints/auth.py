@@ -205,13 +205,22 @@ def logout(db: Session = Depends(get_db), current_user: User = Depends(get_curre
 @router.post("/activity")
 def record_activity(db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
     """The person is using the screen (typing, clicking). Only this call extends a session's idle time;
-    polling and other reads never do. At most one write a minute."""
+    polling and other reads never do. Writes are spaced by the idle limit (session_service.policy)."""
     from app.models.identity import UserSessionModel
     sid = getattr(current_user, "_session_id", None)
     row = db.query(UserSessionModel).filter(UserSessionModel.id == sid).first() if sid else None
     moved = session_service.record_activity(db, row) if row is not None else False
-    return {"recorded": moved, "last_activity_at": row.last_seen_at.isoformat() + "Z" if row is not None else None,
-            "idle_timeout_minutes": int(session_service.idle_limit().total_seconds() // 60)}
+    return {"recorded": moved, **session_service.policy(row)}
+
+
+@router.get("/session")
+def session_status(db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    """The current session's idle rule and deadline, so a screen nobody touches clears itself when the
+    server ends it. Reading this never extends the session."""
+    from app.models.identity import UserSessionModel
+    sid = getattr(current_user, "_session_id", None)
+    row = db.query(UserSessionModel).filter(UserSessionModel.id == sid).first() if sid else None
+    return session_service.policy(row)
 
 
 @router.get("/sessions")

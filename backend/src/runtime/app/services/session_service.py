@@ -10,11 +10,37 @@ from app.core.security import create_access_token
 from app.models.identity import UserSessionModel
 from app.models.user import User
 
-ACTIVITY_EVERY = timedelta(seconds=60)   # last_seen_at = last recorded user activity, at most once a minute
-
 
 def idle_limit() -> timedelta:
     return timedelta(minutes=max(1, int(getattr(settings, "SESSION_IDLE_TIMEOUT_MINUTES", 30))))
+
+
+def heartbeat_every() -> timedelta:
+    """How often the screen reports that a person is using it: a quarter of the idle limit, at most once
+    a minute (1-minute limit: every 15 s; 2 minutes: 30 s; 4 minutes or more: 60 s). Three missed or
+    delayed reports still leave the session open (PR #8 re-audit, A2)."""
+    return min(timedelta(seconds=60), idle_limit() / 4)
+
+
+def activity_write_every() -> timedelta:
+    """The server records activity at most this often: half the heartbeat, so a report that arrives a
+    little early (browser timers, network delay) is never dropped."""
+    return heartbeat_every() / 2
+
+
+def policy(row: Optional[UserSessionModel]) -> dict:
+    """What the screen needs to follow the server's idle rule (read only; never extends the session)."""
+    now = datetime.utcnow()
+    out = {"idle_timeout_minutes": int(idle_limit().total_seconds() // 60),
+           "idle_timeout_seconds": int(idle_limit().total_seconds()),
+           "heartbeat_seconds": int(heartbeat_every().total_seconds()),
+           "server_time": now.isoformat() + "Z", "last_activity_at": None, "idle_deadline_at": None}
+    if row is not None:
+        deadline = row.last_seen_at + idle_limit()
+        if row.expires_at:
+            deadline = min(deadline, row.expires_at)
+        out.update(last_activity_at=row.last_seen_at.isoformat() + "Z", idle_deadline_at=deadline.isoformat() + "Z")
+    return out
 
 
 def start(db: Session, user: User, ip: Optional[str] = None, user_agent: Optional[str] = None):
@@ -79,14 +105,18 @@ def check(db: Session, sid: str, user: User):
 
 
 def record_activity(db: Session, row: UserSessionModel) -> bool:
-    """A person used the screen (typing, clicking): move last activity, at most once a minute."""
+    """A person used the screen (typing, clicking): move last activity, at most once per
+    activity_write_every() (derived from the idle limit)."""
     now = datetime.utcnow()
-    if now - row.last_seen_at >= ACTIVITY_EVERY:
+    every = activity_write_every()
+    if now - row.last_seen_at >= every:
         changed = db.query(UserSessionModel).filter(
             UserSessionModel.id == row.id, UserSessionModel.ended_at.is_(None),
-            UserSessionModel.last_seen_at <= now - ACTIVITY_EVERY,
+            UserSessionModel.last_seen_at <= now - every,
         ).update({"last_seen_at": now}, synchronize_session=False)
         db.commit()
+        if changed:
+            db.refresh(row)
         return bool(changed)
     return False
 

@@ -1,4 +1,5 @@
-"""Run the MS-001 browser acceptance test against a disposable database and this checkout."""
+"""Run the MS-001 browser acceptance test (two-minute and one-minute idle policies) against disposable
+databases and this checkout."""
 import os
 import secrets
 import shutil
@@ -43,35 +44,63 @@ def stop(process):
             process.wait()
 
 
+USERS = (("idle", "Organization Administrator"), ("active", "Organization Administrator"),
+         ("slow", "Organization Administrator"), ("platform", "System Administrator"))
+
+
+def run_policy(minutes, node, tmp, stack):
+    """One idle policy: fresh database, backend with that limit, the Chromium scenarios, then the server's
+    record of every session (PR #8 re-audit A2: one-minute and two-minute policies)."""
+    db = Path(tmp) / f"sessions_{minutes}.sqlite"
+    env = dict(os.environ, SQLALCHEMY_DATABASE_URL="sqlite:///" + db.as_posix(), SESSION_IDLE_TIMEOUT_MINUTES=str(minutes))
+    subprocess.run([sys.executable, "-m", "alembic", "upgrade", "head"], cwd=BACKEND, check=True, env=env,
+                   stdout=subprocess.DEVNULL)
+    seed = (
+        "import os\n"
+        "from app.db.database import SessionLocal\n"
+        "from app.core.security import get_password_hash\n"
+        "from app.models.organization import OrganizationModel\n"
+        "from app.models.user import User\n"
+        "with SessionLocal() as session:\n"
+        "    session.add(OrganizationModel(id='AUDIT', name='Browser fixture', status='Active'))\n"
+        f"    for tag, role in {USERS!r}:\n"
+        "        session.add(User(email=tag + '@audit.example.org', full_name=tag.title() + ' Reviewer',\n"
+        "                         hashed_password=get_password_hash(os.environ['AUDIT_PW']), is_active=True,\n"
+        "                         org_id=None if role == 'System Administrator' else 'AUDIT', role=role))\n"
+        "    session.commit()\n")
+    subprocess.run([sys.executable, "-c", seed], cwd=BACKEND, check=True, env=env)
+    backend = subprocess.Popen([sys.executable, "-m", "uvicorn", "app.main:app", "--host", "127.0.0.1",
+                                "--port", "58231", "--log-level", "warning", "--no-access-log"], cwd=BACKEND, env=env)
+    try:
+        wait_ready(58231, backend)
+        subprocess.run([node, SCRIPT], check=True, timeout=minutes * 60 + 330, env=dict(env, IDLE_MINUTES=str(minutes)))
+    finally:
+        stop(backend)
+    with closing(connect(db)) as conn:
+        rows = dict((email, (created, seen, ended, reason)) for email, created, seen, ended, reason in conn.execute(
+            "SELECT email, s.created_at, last_seen_at, ended_at, end_reason FROM user_sessions s "
+            "JOIN users u ON u.id=s.user_id"))
+        for untouched in ("idle", "platform"):
+            created, seen, ended, reason = rows[untouched + "@audit.example.org"]
+            assert created == seen and ended and reason == "idle_timeout", (minutes, untouched, rows)
+        for typing in ("active", "slow"):
+            created, seen, ended, reason = rows[typing + "@audit.example.org"]
+            assert created < seen and ended is None, (minutes, typing, rows)
+        timeouts = conn.execute("SELECT count(*) FROM audit_logs WHERE action='SECURITY:SESSION_IDLE_TIMEOUT'").fetchone()
+        assert timeouts == (2,), timeouts
+    print(f"{minutes}-minute policy: both untouched screens (dashboard, Platform Admin) returned to sign-in with "
+          "last activity unchanged and one timeout each; both typing sessions (one with 3 s delays) stayed active.")
+
+
 def main():
     node = os.environ.get("NODE_BINARY", "node")
     with tempfile.TemporaryDirectory(prefix="ms001-browser-") as tmp, ExitStack() as stack:
-        db = Path(tmp) / "sessions.sqlite"
         os.environ.pop("DATABASE_URL", None)
         os.environ.update(TESTING="1", SECRET_KEY=secrets.token_hex(32), AUDIT_PW=secrets.token_hex(18) + "A9",
-                          SQLALCHEMY_DATABASE_URL="sqlite:///" + db.as_posix(),
                           NEXT_PUBLIC_BACKEND_URL="http://127.0.0.1:58231", NEXT_TELEMETRY_DISABLED="1",
-                          ALLOWED_WS_ORIGINS='["http://127.0.0.1:58230"]', SESSION_IDLE_TIMEOUT_MINUTES="2")
+                          ALLOWED_WS_ORIGINS='["http://127.0.0.1:58230"]')
         runtime = str(BACKEND / "src/runtime")
-        sys.path.insert(0, runtime)
         os.environ["PYTHONPATH"] = runtime + os.pathsep + os.environ.get("PYTHONPATH", "")
-        subprocess.run([sys.executable, "-m", "alembic", "upgrade", "head"], cwd=BACKEND, check=True)
-        from app.db.database import SessionLocal
-        from app.core.security import get_password_hash
-        from app.models.organization import OrganizationModel
-        from app.models.user import User
-        with SessionLocal() as session:
-            session.add(OrganizationModel(id="AUDIT", name="Browser fixture", status="Active"))
-            for tag in ("idle", "active"):
-                session.add(User(email=tag + "@audit.example.org", full_name=tag.title() + " Reviewer",
-                                 hashed_password=get_password_hash(os.environ["AUDIT_PW"]), is_active=True,
-                                 org_id="AUDIT", role="Organization Administrator"))
-            session.commit()
-        from app.db.database import engine
-        engine.dispose()
-        backend = subprocess.Popen([sys.executable, "-m", "uvicorn", "app.main:app", "--host", "127.0.0.1",
-                                    "--port", "58231", "--log-level", "warning", "--no-access-log"], cwd=BACKEND)
-        stack.callback(stop, backend)
         standalone = FRONTEND / ".next/standalone"
         shutil.copytree(FRONTEND / ".next/static", standalone / ".next/static", dirs_exist_ok=True)
         if (FRONTEND / "public").is_dir():
@@ -79,19 +108,10 @@ def main():
         frontend = subprocess.Popen([node, "server.js"], cwd=standalone,
                                     env=dict(os.environ, HOSTNAME="127.0.0.1", PORT="58230"))
         stack.callback(stop, frontend)
-        wait_ready(58231, backend)
         wait_ready(58230, frontend)
-        subprocess.run([node, SCRIPT], check=True, timeout=330)
-        with closing(connect(db)) as conn:
-            rows = dict((email, (created, seen, ended, reason)) for email, created, seen, ended, reason in conn.execute(
-                "SELECT email, s.created_at, last_seen_at, ended_at, end_reason FROM user_sessions s "
-                "JOIN users u ON u.id=s.user_id"))
-            created, seen, ended, reason = rows["idle@audit.example.org"]
-            assert created == seen and ended and reason == "idle_timeout", rows
-            created, seen, ended, reason = rows["active@audit.example.org"]
-            assert created < seen and ended is None, rows
-            assert conn.execute("SELECT count(*) FROM audit_logs WHERE action='SECURITY:SESSION_IDLE_TIMEOUT'").fetchone() == (1,)
-            print("Idle redirected, last activity unchanged, one timeout. Typing kept second session active.")
+        policies = [int(m) for m in os.environ.get("MS001_IDLE_POLICIES", "2,1").split(",")]
+        for minutes in policies:
+            run_policy(minutes, node, tmp, stack)
 
 
 if __name__ == "__main__":

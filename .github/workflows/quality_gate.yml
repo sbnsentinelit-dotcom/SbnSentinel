@@ -172,6 +172,33 @@ jobs:
       run: |
         pytest tests/ -q -p no:cacheprovider
 
+    - name: Check out main 665fa4f (pre-MS-001 schema)
+      uses: actions/checkout@v4
+      with:
+        ref: 665fa4fc8f13a894499b9e8aea68ca41ae3c6340
+        path: ms001-baseline
+        persist-credentials: false
+
+    - name: Check out the previous PR head c48511b
+      uses: actions/checkout@v4
+      with:
+        ref: c48511b64b61a7158f59e48863572bc27ab7538e
+        path: ms001-previous
+        persist-credentials: false
+
+    - name: Check out the reviewed revision ad8c6f2
+      uses: actions/checkout@v4
+      with:
+        ref: ad8c6f218c3b4394b583c13eec828545f8775a17
+        path: ms001-reviewed
+        persist-credentials: false
+
+    - name: Audit history through the upgrade from the previous application (A10, SQLite)
+      env:
+        SECRET_KEY: "test-secret-key-for-ci"
+      run: |
+        python tests/migrations/verify_ms001_audit_upgrade.py ../ms001-baseline/backend ../ms001-previous/backend ../ms001-reviewed/backend
+
   backend-postgresql:
     name: Backend on PostgreSQL (MS-001 and PR 8)
     runs-on: ubuntu-latest
@@ -249,6 +276,28 @@ jobs:
       run: |
         createdb -h localhost -U sentinel ms001_upgrade_fixture
         python tests/migrations/verify_ms001_upgrade.py ../ms001-baseline/backend
+
+    - name: Check out the previous PR head c48511b
+      uses: actions/checkout@v4
+      with:
+        ref: c48511b64b61a7158f59e48863572bc27ab7538e
+        path: ms001-previous
+        persist-credentials: false
+
+    - name: Check out the reviewed revision ad8c6f2
+      uses: actions/checkout@v4
+      with:
+        ref: ad8c6f218c3b4394b583c13eec828545f8775a17
+        path: ms001-reviewed
+        persist-credentials: false
+
+    - name: Audit history through the upgrade from the previous application (A10, PostgreSQL)
+      env:
+        PGPASSWORD: sentinel-ci-only
+        MS001_AUDIT_DATABASE_URL: postgresql://sentinel:sentinel-ci-only@localhost:5432/ms001_audit_fixture
+      run: |
+        createdb -h localhost -U sentinel ms001_audit_fixture
+        python tests/migrations/verify_ms001_audit_upgrade.py ../ms001-baseline/backend ../ms001-previous/backend ../ms001-reviewed/backend
 
   frontend-quality:
     name: Frontend Quality Assurance

@@ -322,12 +322,13 @@ def _imported_count(result: Dict[str, Any]) -> Optional[int]:
     return None
 
 
-async def _run_sync(db: Session, c: ConnectorModel, actor) -> Dict[str, Any]:
+async def _run_sync(db: Session, c: ConnectorModel, actor, operation_id: Optional[str] = None) -> Dict[str, Any]:
     """One recorded sync run for a connection: started, finished, status, imported count or failure.
     A successful run also records the import it brought in."""
     from app.models.integration_evidence import ConnectorSyncRunModel, DataImportModel
     run = ConnectorSyncRunModel(connector_id=c.id, clinic_id=c.clinic_id, started_at=datetime.utcnow(),
-                                status="running", requested_by=getattr(actor, "email", None))
+                                status="running", requested_by=getattr(actor, "email", None),
+                                operation_id=operation_id)
     db.add(run)
     db.commit()
     try:
@@ -365,7 +366,24 @@ def _run_view(run) -> Dict[str, Any]:
         return d.isoformat() + "Z" if d else None
     return {"run_id": run.id, "connector_id": run.connector_id, "clinic_id": run.clinic_id, "status": run.status,
             "started_at": iso(run.started_at), "finished_at": iso(run.finished_at),
-            "imported_count": run.imported_count, "error": run.error}
+            "imported_count": run.imported_count, "error": run.error,
+            "operation_id": getattr(run, "operation_id", None)}
+
+
+def _operation_view(db: Session, op) -> Optional[Dict[str, Any]]:
+    """A clinic sync action with every run it started (A6): the total is the sum of its successful runs."""
+    if op is None:
+        return None
+    from app.models.integration_evidence import ConnectorSyncRunModel
+    runs = db.query(ConnectorSyncRunModel).filter(ConnectorSyncRunModel.operation_id == op.id) \
+        .order_by(ConnectorSyncRunModel.started_at).all()
+
+    def iso(d):
+        return d.isoformat() + "Z" if d else None
+    return {"operation_id": op.id, "clinic_id": op.clinic_id, "status": op.status,
+            "started_at": iso(op.started_at), "finished_at": iso(op.finished_at),
+            "connections": op.connections, "succeeded": op.succeeded_count, "failed": op.failed_count,
+            "imported_total": op.imported_total, "runs": [_run_view(r) for r in runs]}
 
 
 @router.post("/sync")
@@ -390,15 +408,51 @@ class ClinicSyncRequest(BaseModel):
 
 
 def _sync_status(db: Session, clinic_id: str) -> Dict[str, Any]:
-    from app.models.integration_evidence import ConnectorSyncRunModel
+    """The clinic's connections and its sync history. "last_successful_operation" is the most recent
+    "Sync Live Data" action that imported anything (every run, or some when another failed): the clinic
+    card shows its total, the same number the action's own message showed (A6). last_run and
+    last_success remain the single most recent connector runs."""
+    from app.models.integration_evidence import ClinicSyncOperationModel, ConnectorSyncRunModel
     connectors = db.query(ConnectorModel).filter_by(clinic_id=clinic_id).all()
     runs = db.query(ConnectorSyncRunModel).filter(ConnectorSyncRunModel.clinic_id == clinic_id)
     last_run = runs.order_by(ConnectorSyncRunModel.started_at.desc()).first()
     last_ok = runs.filter(ConnectorSyncRunModel.status == "succeeded") \
         .order_by(ConnectorSyncRunModel.finished_at.desc()).first()
+    ops = db.query(ClinicSyncOperationModel).filter(ClinicSyncOperationModel.clinic_id == clinic_id)
+    last_op = ops.order_by(ClinicSyncOperationModel.started_at.desc()).first()
+    last_ok_op = ops.filter(ClinicSyncOperationModel.status.in_(("succeeded", "partial"))) \
+        .order_by(ClinicSyncOperationModel.finished_at.desc()).first()
     return {"clinic_id": clinic_id, "configured": any(c.status != "Draft" for c in connectors),
             "connections": [connector_view(db, c) for c in connectors],
-            "last_run": _run_view(last_run), "last_success": _run_view(last_ok)}
+            "last_run": _run_view(last_run), "last_success": _run_view(last_ok),
+            "last_operation": _operation_view(db, last_op),
+            "last_successful_operation": _operation_view(db, last_ok_op)}
+
+
+STALE_OPERATION = timedelta(minutes=15)
+
+
+def _start_operation(db: Session, clinic_id: str, actor, connections: int):
+    """Open the clinic's sync action, or 409 while another one is still running for the clinic."""
+    from sqlalchemy.exc import IntegrityError
+    from app.models.integration_evidence import ClinicSyncOperationModel
+    now = datetime.utcnow()
+    # An action that never finished (the server stopped part-way) no longer blocks the clinic.
+    db.query(ClinicSyncOperationModel).filter(
+        ClinicSyncOperationModel.clinic_id == clinic_id, ClinicSyncOperationModel.status == "running",
+        ClinicSyncOperationModel.started_at < now - STALE_OPERATION,
+    ).update({"status": "failed", "finished_at": now}, synchronize_session=False)
+    db.commit()
+    op = ClinicSyncOperationModel(clinic_id=clinic_id, started_at=now, status="running", connections=connections,
+                                  requested_by=getattr(actor, "email", None))
+    db.add(op)
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(status_code=409,
+                            detail="A sync for this clinic is already running; nothing new was started.")
+    return op
 
 
 @router.get("/sync-status")
@@ -423,9 +477,28 @@ async def sync_clinic(request: ClinicSyncRequest, db: Session = Depends(get_db),
     if not ready:
         raise HTTPException(status_code=409,
                             detail="The clinic's connection is not verified with the provider; nothing was synced.")
-    runs = [await _run_sync(db, c, actor) for c in ready]
+    op = _start_operation(db, clinic, actor, len(ready))
+    try:
+        runs = [await _run_sync(db, c, actor, operation_id=op.id) for c in ready]
+    finally:
+        db.rollback()
+        db.refresh(op)
+        if op.status == "running":
+            from app.models.integration_evidence import ConnectorSyncRunModel
+            done = db.query(ConnectorSyncRunModel).filter(ConnectorSyncRunModel.operation_id == op.id).all()
+            ok = [r for r in done if r.status == "succeeded"]
+            op.succeeded_count, op.failed_count = len(ok), op.connections - len(ok)
+            op.imported_total = sum(r.imported_count or 0 for r in ok)
+            op.status = "succeeded" if len(ok) == op.connections else ("partial" if ok else "failed")
+            op.finished_at = datetime.utcnow()
+            if actor is not None:
+                from app.core.access import record
+                record(db, actor, "CLINIC_SYNC_" + op.status.upper(), "Integration Center", clinic_id=clinic,
+                       target_type="sync_operation", target_id=op.id,
+                       detail=f"imported {op.imported_total} from {len(ok)} of {op.connections} connections")
+            db.commit()
     status_now = _sync_status(db, clinic)
-    return {"runs": runs, **status_now}
+    return {"operation": _operation_view(db, op), "runs": runs, **status_now}
 
 
 @router.delete("/disconnect/{connector_id}")

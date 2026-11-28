@@ -110,8 +110,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onSaveSettings, acti
   const [syncStats, setSyncStats] = useState<{ total_encounters: number; paid_count: number; pending_count: number; denied_count: number } | null>(null);
   type Connection = { id: string; name: string; type: string; verification: string; latency_ms: number | null; last_sync: string | null };
   type SyncRun = { run_id: string; status: string; finished_at: string | null; imported_count: number | null; error: string | null };
+  // One "Sync Live Data" action and every connector run it started (PR #8 re-audit, A6).
+  type SyncOperation = { operation_id: string; status: string; finished_at: string | null; connections: number; succeeded: number; failed: number; imported_total: number; runs: SyncRun[] };
   const [syncClinicId, setSyncClinicId] = useState('');
-  const [syncStatus, setSyncStatus] = useState<{ configured: boolean; connections: Connection[]; last_run: SyncRun | null; last_success: SyncRun | null } | null>(null);
+  const [syncStatus, setSyncStatus] = useState<{ configured: boolean; connections: Connection[]; last_run: SyncRun | null; last_success: SyncRun | null; last_operation?: SyncOperation | null; last_successful_operation?: SyncOperation | null } | null>(null);
   const selectedClinic = useRef('');
   const statusRequest = useRef(0);
   const [syncStatusError, setSyncStatusError] = useState('');
@@ -236,9 +238,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onSaveSettings, acti
       if (selectedClinic.current !== syncClinicId) return;
       ++statusRequest.current;
       setSyncStatus(data);
-      const failed = (data.runs || []).filter((r: SyncRun) => r.status !== 'succeeded');
-      if (failed.length) showToast(`Sync failed: ${failed[0].error || 'the provider did not complete the sync'}`, 'error');
-      else showToast(`Sync complete: ${(data.runs || []).reduce((a: number, r: SyncRun) => a + (r.imported_count || 0), 0)} record(s) imported.`);
+      // The message and the clinic card read the same recorded operation, so they always agree.
+      const op: SyncOperation | undefined = data.operation;
+      const firstError = (op?.runs || []).find(r => r.status !== 'succeeded')?.error || 'the provider did not complete the sync';
+      if (!op || op.status === 'failed') showToast(`Sync failed: ${firstError}`, 'error');
+      else if (op.status === 'partial') showToast(`Sync partly complete: ${op.imported_total} record(s) imported; ${op.failed} of ${op.connections} connection(s) failed: ${firstError}`, 'error');
+      else showToast(`Sync complete: ${op.imported_total} record(s) imported.`);
     } catch (err: any) {
       // The server says why nothing was synced (no connection, or not verified); it is shown as is.
       showToast((err?.message || 'The server did not answer; nothing was synced.'), 'error');
@@ -1205,9 +1210,11 @@ document.body
                    <div className="grid grid-cols-2 md:grid-cols-4 gap-4 pt-4 border-t border-white/10 text-white">
                       <div className="bg-white/5 p-3 rounded-[14px]">
                          <p className="text-[10px] text-white/50 uppercase font-bold tracking-wider">Synced Encounters</p>
-                         <p className="text-xl font-extrabold text-white mt-0.5">{syncStatus?.last_success ? `${syncStatus.last_success.imported_count ?? 0} Records` : syncStatusError ? 'Not available' : 'Not synced'}</p>
-                         <p className="text-[10px] text-white/50 mt-0.5">{syncStatus?.last_success?.finished_at ? `Last sync ${new Date(syncStatus.last_success.finished_at).toLocaleString()}` : syncStatus?.last_run?.status === 'failed' ? 'Last attempt failed' : 'No sync recorded'}</p>
-                         {syncStatus?.last_run && <p className="text-xs text-white/70">Latest run {syncStatus.last_run.run_id} · {syncStatus.last_run.status}{syncStatus.last_run.error ? ` · ${syncStatus.last_run.error}` : ''}</p>}
+                         <p className="text-xl font-extrabold text-white mt-0.5">{syncStatus?.last_successful_operation ? `${syncStatus.last_successful_operation.imported_total} Records` : syncStatusError ? 'Not available' : 'Not synced'}</p>
+                         <p className="text-[10px] text-white/50 mt-0.5">{syncStatus?.last_successful_operation?.finished_at ? `Last sync ${new Date(syncStatus.last_successful_operation.finished_at).toLocaleString()}${syncStatus.last_successful_operation.failed ? ` · ${syncStatus.last_successful_operation.failed} of ${syncStatus.last_successful_operation.connections} connections failed` : ''}` : syncStatus?.last_operation?.status === 'failed' || syncStatus?.last_run?.status === 'failed' ? 'Last attempt failed' : 'No sync recorded'}</p>
+                         {syncStatus?.last_operation
+                           ? <p className="text-xs text-white/70">Latest sync · {syncStatus.last_operation.status} · {syncStatus.last_operation.runs.map(r => `run ${r.run_id} ${r.status}${r.imported_count != null ? ` (${r.imported_count})` : ''}${r.error ? ` (${r.error})` : ''}`).join(' · ')}</p>
+                           : syncStatus?.last_run && <p className="text-xs text-white/70">Latest run {syncStatus.last_run.run_id} · {syncStatus.last_run.status}{syncStatus.last_run.error ? ` · ${syncStatus.last_run.error}` : ''}</p>}
                       </div>
                       <div className="bg-white/5 p-3 rounded-[14px]">
                          <p className="text-[10px] text-white/50 uppercase font-bold tracking-wider">Financial Claims</p>

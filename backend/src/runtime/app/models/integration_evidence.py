@@ -7,7 +7,7 @@
 import uuid
 from datetime import datetime
 
-from sqlalchemy import Column, DateTime, Integer, String
+from sqlalchemy import Column, DateTime, Index, Integer, String, text
 
 from app.db.database import Base
 
@@ -24,6 +24,28 @@ class ConnectorProbeModel(Base):
     requested_by = Column(String, nullable=True)
 
 
+class ClinicSyncOperationModel(Base):
+    """One "Sync Live Data" action for a clinic (PR #8 re-audit, A6): the parent of the connector runs it
+    started, with the total they imported. The toast and the clinic card both show this operation."""
+    __tablename__ = "clinic_sync_operations"
+    # One running action per clinic: a second press while one runs is refused, never double-counted.
+    __table_args__ = (
+        Index("uq_clinic_sync_running", "clinic_id", unique=True,
+              sqlite_where=text("status = 'running'"), postgresql_where=text("status = 'running'")),
+    )
+
+    id = Column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    clinic_id = Column(String, index=True, nullable=False)
+    started_at = Column(DateTime, nullable=False, default=datetime.utcnow)
+    finished_at = Column(DateTime, nullable=True)
+    status = Column(String(16), nullable=False, default="running")   # running | succeeded | partial | failed
+    connections = Column(Integer, nullable=False, default=0)
+    succeeded_count = Column(Integer, nullable=False, default=0)
+    failed_count = Column(Integer, nullable=False, default=0)
+    imported_total = Column(Integer, nullable=False, default=0)
+    requested_by = Column(String, nullable=True)
+
+
 class ConnectorSyncRunModel(Base):
     __tablename__ = "connector_sync_runs"
 
@@ -36,6 +58,7 @@ class ConnectorSyncRunModel(Base):
     imported_count = Column(Integer, nullable=True)
     error = Column(String, nullable=True)
     requested_by = Column(String, nullable=True)
+    operation_id = Column(String(36), index=True, nullable=True)   # the clinic sync action that started it
 
 
 class DataImportModel(Base):
@@ -50,6 +73,18 @@ class DataImportModel(Base):
     accepted_count = Column(Integer, nullable=False, default=0)
     completed_at = Column(DateTime, nullable=False, default=datetime.utcnow)
     recorded_by = Column(String, nullable=True)
+
+
+class AuditScopeArchiveModel(Base):
+    """The organization and clinic an audit row showed before the upgrade withdrew them for lack of
+    event-time evidence (PR #8 A10). Restricted: no tenant endpoint reads it; each row has a review entry."""
+    __tablename__ = "audit_scope_archive"
+
+    audit_id = Column(String, primary_key=True)
+    org_id = Column(String, nullable=True)
+    clinic_id = Column(String, nullable=True)
+    reason = Column(String, nullable=False)
+    archived_at = Column(DateTime, nullable=False, default=datetime.utcnow)
 
 
 class OwnershipReviewModel(Base):

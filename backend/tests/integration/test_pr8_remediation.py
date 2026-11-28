@@ -861,3 +861,310 @@ def test_installed_r2_is_corrected_without_guessing_erased_history():
         assert db.scalar(text("SELECT kind FROM ownership_review WHERE subject_type='audit_event' AND subject_id='42'")) == "missing_scope"
         assert db.scalar(text("SELECT org_id FROM audit_logs WHERE id=42")) is None
         assert db.scalar(text("SELECT source_kind FROM data_imports WHERE id='old'")) == "unverified"
+
+
+# ================================================================ PR #8 re-audit (ad8c6f2)
+# A10 the upgrade keeps scope the MS-001 writer recorded; ambiguous rows stay restricted with their value
+# A2  activity timing follows the idle limit; an untouched screen learns its deadline
+# A6  one "Sync Live Data" action is one operation with one total
+# A8  two clinics may import the same local visit ids
+
+def _c48511b_database(engine):
+    """A database as c48511b left it: r1 copied the actor's scope onto an older row; afterwards the MS-001
+    writer recorded a screen action, an inactive-account sign-in and a sign-in, each with its scope."""
+    t0 = datetime(2026, 11, 28, 9, 0, 0)
+    with engine.begin() as c:
+        for ddl in (
+            "CREATE TABLE organizations (id VARCHAR PRIMARY KEY, name VARCHAR, status VARCHAR, time_zone VARCHAR, "
+            "created_date DATETIME, updated_at DATETIME, suspended_at DATETIME)",
+            "CREATE TABLE clinics (id VARCHAR PRIMARY KEY, name VARCHAR, address VARCHAR, phone VARCHAR, "
+            "status VARCHAR, org_id VARCHAR, created_at DATETIME, updated_at DATETIME, deactivated_at DATETIME)",
+            "CREATE TABLE users (id INTEGER PRIMARY KEY, email VARCHAR, org_id VARCHAR, clinic_id VARCHAR)",
+            "CREATE TABLE user_sessions (id VARCHAR PRIMARY KEY, user_id INTEGER, created_at DATETIME, "
+            "last_seen_at DATETIME, expires_at DATETIME, ended_at DATETIME, end_reason VARCHAR)",
+            "CREATE TABLE audit_logs (id VARCHAR PRIMARY KEY, timestamp DATETIME, user_system VARCHAR, action VARCHAR, "
+            "module VARCHAR, correlation_id VARCHAR, org_id VARCHAR, clinic_id VARCHAR, target_type VARCHAR, "
+            "target_id VARCHAR, detail VARCHAR)",
+        ):
+            c.execute(text(ddl))
+        # pre-MS-001 organization (no updated_at); r1 gave the clinic its owner at t0
+        c.execute(text("INSERT INTO organizations (id, name, status, time_zone, created_date) "
+                       "VALUES ('ORG-QA', 'QA', 'Active', 'UTC', :d)"), {"d": t0 - timedelta(days=30)})
+        c.execute(text("INSERT INTO clinics (id, name, status, org_id, updated_at) "
+                       "VALUES ('CLINIC-QA', 'QA clinic', 'Active', 'ORG-QA', :t)"), {"t": t0})
+        c.execute(text("INSERT INTO users VALUES (1, 'admin@qa', 'ORG-QA', 'CLINIC-QA'), (2, 'inactive@qa', 'ORG-QA', "
+                       "'CLINIC-QA')"))
+        c.execute(text("INSERT INTO user_sessions (id, user_id, created_at, last_seen_at, expires_at) "
+                       "VALUES ('S1', 1, :t, :t, :t)"), {"t": t0 + timedelta(minutes=1)})
+        rows = (
+            ("legacy", t0 - timedelta(days=1), "admin@qa", "SECURITY:USER_LOGIN", None),   # copied by r1
+            ("screen", t0 + timedelta(minutes=2), "admin@qa", "VIEWED_PATIENT_CHART", None),
+            ("inactive", t0 + timedelta(minutes=3), "inactive@qa", "SECURITY:FAILED_LOGIN_INACTIVE", None),
+            ("login", t0 + timedelta(minutes=1), "admin@qa", "SECURITY:USER_LOGIN", "session"),
+        )
+        for rid, at, who, action, target in rows:
+            c.execute(text("INSERT INTO audit_logs (id, timestamp, user_system, action, module, org_id, clinic_id, "
+                           "target_type) VALUES (:i, :t, :w, :a, 'Authentication', 'ORG-QA', 'CLINIC-QA', :tt)"),
+                      {"i": rid, "t": at, "w": who, "a": action, "tt": target})
+
+
+def _scopes(conn):
+    return {r[0]: (r[1], r[2], r[3]) for r in conn.execute(text(
+        "SELECT id, org_id, clinic_id, scope_source FROM audit_logs"))}
+
+
+def test_reaudit_a10_the_upgrade_keeps_scope_the_ms001_writer_recorded(tmp_path):
+    from alembic.migration import MigrationContext
+    from alembic.operations import Operations
+    engine = create_engine(f"sqlite:///{(tmp_path / 'c48511b.db').as_posix()}")
+    _c48511b_database(engine)
+    r2 = _upgrade_with_r2(engine)
+    with engine.connect() as c:
+        scopes = _scopes(c)
+        archive = c.execute(text("SELECT audit_id, org_id, clinic_id FROM audit_scope_archive")).fetchall()
+        review = c.execute(text("SELECT subject_id, kind FROM ownership_review WHERE subject_type = 'audit_event'")).fetchall()
+    for kept in ("screen", "inactive", "login"):                 # recorded with the event: kept
+        assert scopes[kept] == ("ORG-QA", "CLINIC-QA", "event"), kept
+    assert scopes["legacy"] == (None, None, "unresolved")        # copied by r1: withdrawn ...
+    assert [tuple(r) for r in archive] == [("legacy", "ORG-QA", "CLINIC-QA")]   # ... but never lost
+    assert [tuple(r) for r in review] == [("legacy", "ambiguous_scope")]
+    with engine.begin() as conn:                                  # running it again changes nothing
+        with Operations.context(MigrationContext.configure(conn)):
+            r2.upgrade()
+    with engine.connect() as c:
+        assert _scopes(c) == scopes
+        assert c.execute(text("SELECT COUNT(*) FROM ownership_review WHERE subject_type = 'audit_event'")).scalar() == 1
+    with engine.begin() as conn:                                  # downgrade puts the original value back
+        with Operations.context(MigrationContext.configure(conn)):
+            r2.downgrade()
+    with engine.connect() as c:
+        assert tuple(c.execute(text("SELECT org_id, clinic_id FROM audit_logs WHERE id = 'legacy'")).one()) == (
+            "ORG-QA", "CLINIC-QA")
+
+
+def test_reaudit_a10_an_already_upgraded_database_is_listed_and_restored_from_its_backup(tmp_path):
+    import shutil
+    from alembic.migration import MigrationContext
+    from alembic.operations import Operations
+    backup_file, live_file = tmp_path / "pre_upgrade_backup.db", tmp_path / "live.db"
+    backup = create_engine(f"sqlite:///{backup_file.as_posix()}")
+    _c48511b_database(backup)
+    backup.dispose()
+    shutil.copy(backup_file, live_file)
+    live = create_engine(f"sqlite:///{live_file.as_posix()}")
+    # What the earlier r2 (ad8c6f2) did: only a named subject counted as event-time scope.
+    with live.begin() as c:
+        c.execute(text("ALTER TABLE audit_logs ADD COLUMN scope_source VARCHAR(16)"))
+        c.execute(text("UPDATE audit_logs SET scope_source = 'event' WHERE target_type IS NOT NULL"))
+        c.execute(text("UPDATE audit_logs SET org_id = NULL, clinic_id = NULL, scope_source = 'unresolved' "
+                       "WHERE scope_source IS NULL"))
+    _upgrade_with_r2(live)
+    with live.begin() as c:
+        with Operations.context(MigrationContext.configure(c)):
+            _load_revision("r3_ms001_closeout").upgrade()
+            _load_revision("r4_ms001_audit_recovery").upgrade()
+    with live.connect() as c:
+        listed = dict(c.execute(text("SELECT subject_id, kind FROM ownership_review WHERE subject_type = 'audit_event'")).all())
+    assert listed == {"screen": "missing_scope", "inactive": "missing_scope"}   # the two real events
+    spec = importlib.util.spec_from_file_location(
+        "restore_audit_scope", os.path.join(os.path.dirname(__file__), "../../scripts/restore_audit_scope.py"))
+    restore = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(restore)
+    with backup.connect() as b, live.begin() as c:
+        report = restore.plan(c, b)
+        assert report["withdrawn_rows"] == 3
+        assert report["counts"] == {"restored": 2, "restricted": 1, "unchanged": 0}
+        outcome = {r["audit_id"]: r["outcome"] for r in report["rows"]}
+        assert outcome == {"screen": "restored", "inactive": "restored", "legacy": "restricted"}
+        restore.apply(c, report)
+    with live.connect() as c:
+        scopes = _scopes(c)
+        assert scopes["screen"] == scopes["inactive"] == ("ORG-QA", "CLINIC-QA", "event")
+        assert scopes["legacy"] == (None, None, "unresolved")
+        assert tuple(c.execute(text("SELECT org_id, clinic_id FROM audit_scope_archive WHERE audit_id = 'legacy'")).one()) == (
+            "ORG-QA", "CLINIC-QA")
+        open_review = dict(c.execute(text("SELECT subject_id, kind FROM ownership_review WHERE subject_type = "
+                                          "'audit_event' AND resolved_at IS NULL")).all())
+        assert open_review == {"legacy": "ambiguous_scope"}       # restored rows' reviews are resolved
+        assert c.execute(text("SELECT detail FROM audit_logs WHERE action = 'AUDIT_SCOPE_RESTORED'")).scalar() == (
+            "restored 2, restricted 1, unchanged 0 of 3 withdrawn rows")
+        assert restore.plan(c, backup.connect())["withdrawn_rows"] == 1   # only the ambiguous row is left
+
+
+def test_reaudit_a2_activity_timing_follows_the_idle_limit(two_orgs, monkeypatch):
+    monkeypatch.setattr(app_settings, "SESSION_IDLE_TIMEOUT_MINUTES", 1)
+    a = two_orgs["A"]
+    h = _h(a["admin"])
+    sid, idle = _current_session(h)
+    assert idle == 1
+    policy = client.get(f"{API}/auth/session", headers=h).json()
+    assert (policy["idle_timeout_seconds"], policy["heartbeat_seconds"]) == (60, 15)
+    assert policy["idle_deadline_at"] and policy["server_time"]
+    before = _session_row(sid).last_seen_at
+    client.get(f"{API}/auth/session", headers=h)                    # reading never extends the session
+    assert _session_row(sid).last_seen_at == before
+    # A person typing: a report every heartbeat (15 s) is always recorded; seven of them cover more than the
+    # one-minute limit and the session stays open.
+    for _ in range(7):
+        _age_session(sid, 16 / 60)
+        r = client.post(f"{API}/auth/activity", headers=h)
+        assert r.status_code == 200 and r.json()["recorded"] is True, r.text
+        assert r.json()["heartbeat_seconds"] == 15
+    _age_session(sid, 5 / 60)                                       # an early duplicate is not written
+    assert client.post(f"{API}/auth/activity", headers=h).json()["recorded"] is False
+    # Nobody touches the screen: past the limit the next request ends it, once, with the reason.
+    _age_session(sid, 61 / 60)
+    r = client.get(f"{API}/auth/session", headers=h)
+    assert r.status_code == 401 and "idle_timeout" in r.json()["detail"]
+    assert len(_audit("SECURITY:SESSION_IDLE_TIMEOUT", target_id=sid)) == 1
+    monkeypatch.setattr(app_settings, "SESSION_IDLE_TIMEOUT_MINUTES", 2)
+    assert client.get(f"{API}/auth/session", headers=_h(a["admin"])).json()["heartbeat_seconds"] == 30
+
+
+def test_reaudit_a6_one_action_with_two_connectors_has_one_total(two_orgs, monkeypatch):
+    from app.models.integration_evidence import ClinicSyncOperationModel
+    a = two_orgs["A"]
+    clinic = a["clinics"][0]
+    first, second = _connector(clinic), _connector(clinic)
+    _probe(first, "verified")
+    _probe(second, "verified")
+    counts = {first: 3, second: 5}
+
+    async def provider(cid):
+        if counts[cid] is None:
+            return {"status": "Error", "error": "Provider timed out"}
+        return {"status": "Success", "processed": counts[cid]}
+    monkeypatch.setattr(reality.connector_manager, "sync_connector", provider)
+    r = client.post(f"{API}/reality/sync-clinic", headers=a["h"], json={"clinic_id": clinic})
+    assert r.status_code == 200, r.text
+    op = r.json()["operation"]
+    assert (op["status"], op["imported_total"], op["connections"]) == ("succeeded", 8, 2)
+    run_ids = sorted(run["run_id"] for run in op["runs"])
+    assert len(run_ids) == 2 and all(run["operation_id"] == op["operation_id"] for run in op["runs"])
+    after = client.get(f"{API}/reality/sync-status", headers=a["h"], params={"clinic_id": clinic}).json()
+    card = after["last_successful_operation"]                       # what the clinic card shows after refresh
+    assert (card["operation_id"], card["imported_total"]) == (op["operation_id"], 8)
+    assert sorted(run["run_id"] for run in card["runs"]) == run_ids
+    # one provider fails: the action is partial, its total is what was imported, and the card says so
+    counts[second] = None
+    partial = client.post(f"{API}/reality/sync-clinic", headers=a["h"], json={"clinic_id": clinic}).json()["operation"]
+    assert (partial["status"], partial["imported_total"], partial["failed"]) == ("partial", 3, 1)
+    card = client.get(f"{API}/reality/sync-status", headers=a["h"], params={"clinic_id": clinic}).json()
+    assert card["last_successful_operation"]["operation_id"] == partial["operation_id"]
+    assert card["last_successful_operation"]["imported_total"] == 3
+    # every provider fails: the card keeps the last action that imported records
+    counts[first] = None
+    failed = client.post(f"{API}/reality/sync-clinic", headers=a["h"], json={"clinic_id": clinic}).json()
+    assert failed["operation"]["status"] == "failed" and failed["operation"]["imported_total"] == 0
+    assert failed["last_successful_operation"]["operation_id"] == partial["operation_id"]
+    assert _audit("CLINIC_SYNC_SUCCEEDED", clinic_id=clinic) and _audit("CLINIC_SYNC_PARTIAL", clinic_id=clinic)
+    # overlapping actions: while one runs for the clinic a second is refused; a stalled one stops blocking
+    counts[first], counts[second] = 3, 5
+    with SessionLocal() as db:
+        running = ClinicSyncOperationModel(clinic_id=clinic, status="running", started_at=datetime.utcnow())
+        db.add(running)
+        db.commit()
+        running_id = running.id
+        with pytest.raises(IntegrityError):
+            db.add(ClinicSyncOperationModel(clinic_id=clinic, status="running", started_at=datetime.utcnow()))
+            db.commit()
+        db.rollback()
+    r = client.post(f"{API}/reality/sync-clinic", headers=a["h"], json={"clinic_id": clinic})
+    assert r.status_code == 409 and "already running" in r.json()["detail"]
+    with SessionLocal() as db:
+        db.get(ClinicSyncOperationModel, running_id).started_at = datetime.utcnow() - timedelta(minutes=20)
+        db.commit()
+    r = client.post(f"{API}/reality/sync-clinic", headers=a["h"], json={"clinic_id": clinic})
+    assert r.status_code == 200 and r.json()["operation"]["imported_total"] == 8
+    with SessionLocal() as db:
+        assert db.get(ClinicSyncOperationModel, running_id).status == "failed"
+        ops = db.query(ClinicSyncOperationModel).filter_by(clinic_id=clinic).all()
+        runs = db.query(ConnectorSyncRunModel).filter(ConnectorSyncRunModel.clinic_id == clinic).all()
+        # every run belongs to exactly one action, and each action's total is its own runs' sum
+        for o in ops:
+            mine = [x for x in runs if x.operation_id == o.id]
+            assert o.imported_total == sum(x.imported_count or 0 for x in mine if x.status == "succeeded")
+
+
+def test_reaudit_a8_two_clinics_import_the_same_local_visit_ids(two_orgs):
+    from app.models.integration_evidence import OwnershipReviewModel
+    from app.services.dubai_seed_service import import_workbook
+    a = two_orgs["A"]
+    clinic_a, clinic_b = a["clinics"]
+    local = [f"V-{_tag()}", f"V-{_tag()}"]
+
+    def rows(amount=120.0):
+        return [{"encounter_id": lid, "patient_name": "Synthetic", "patient_ref": f"P-{lid}", "provider": "Fixture",
+                 "specialty": "General", "date": "2026-11-28", "billing_status": "Pending",
+                 "billed_amount": amount} for lid in local]
+    with SessionLocal() as db:
+        first_a = import_workbook(db, clinic_a, rows())
+        first_b = import_workbook(db, clinic_b, rows())
+        assert (first_a["accepted"], first_b["accepted"]) == (2, 2)
+        assert first_b["renamed"] == {lid: f"{clinic_b}-{lid}" for lid in local}
+        again_a, again_b = import_workbook(db, clinic_a, rows()), import_workbook(db, clinic_b, rows())
+        assert (again_a["accepted"], again_a["repeats"], again_b["accepted"], again_b["repeats"]) == (0, 2, 0, 2)
+        for clinic in (clinic_a, clinic_b):
+            stored = db.query(EncounterModel).filter(EncounterModel.clinic_id == clinic,
+                                                     EncounterModel.source_id.in_(local)).all()
+            assert sorted(e.source_id for e in stored) == sorted(local) and len(stored) == 2
+        # a changed source row is never written over the stored visit; it is listed for review
+        changed = import_workbook(db, clinic_b, rows(amount=999.0))
+        assert (changed["accepted"], changed["repeats"], sorted(changed["changed"])) == (0, 0, sorted(local))
+        stored = db.query(EncounterModel).filter(EncounterModel.clinic_id == clinic_b).all()
+        assert {e.billing_amount for e in stored if e.source_id in local} == {120.0}
+        review = db.query(OwnershipReviewModel).filter_by(subject_type="encounter_source", kind="changed_row").all()
+        assert {r.subject_id for r in review} >= {f"{clinic_b}:{lid}" for lid in local}
+        assert import_workbook(db, clinic_b, rows(amount=999.0))["changed"]   # listed once, not twice
+        assert db.query(OwnershipReviewModel).filter(OwnershipReviewModel.subject_id.in_(
+            [f"{clinic_b}:{lid}" for lid in local])).count() == 2
+    for clinic in (clinic_a, clinic_b):
+        view = client.get(f"{API}/clinics/{clinic}", headers=a["h"]).json()
+        workbook = next(item for item in view["data_sources"] if item["kind"] == "workbook")
+        assert (workbook["records_count"], workbook["imports"]) == (2, 1), workbook
+
+
+def test_reaudit_a8_a_typed_encounter_with_a_workbook_id_is_a_collision_for_review(two_orgs):
+    from app.models.integration_evidence import OwnershipReviewModel
+    from app.services.dubai_seed_service import import_workbook
+    a = two_orgs["A"]
+    clinic = a["clinics"][0]
+    lid = f"V-{_tag()}"
+    body = {"id": lid, "patient_name": "Typed Patient", "provider_name": "Dr Test", "clinic_id": clinic,
+            "date": "2026-11-28", "type": "Consultation"}
+    assert client.post(f"{API}/encounters", headers=a["h"], json=body).status_code == 201
+    row = {"encounter_id": lid, "patient_name": "Synthetic", "patient_ref": "P1", "provider": "Fixture",
+           "specialty": "General", "date": "2026-11-28", "billing_status": "Pending"}
+    with SessionLocal() as db:
+        result = import_workbook(db, clinic, [row])
+        assert (result["accepted"], result["repeats"], result["collisions"]) == (0, 0, [lid])
+        typed = db.get(EncounterModel, lid)
+        assert typed.source_id is None and typed.patient_id == "Typed Patient"     # untouched, never overwritten
+        review = db.query(OwnershipReviewModel).filter_by(subject_type="encounter_source",
+                                                          subject_id=f"{clinic}:{lid}").one()
+        assert review.kind == "collision"
+        assert db.query(EncounterModel).filter(EncounterModel.clinic_id == clinic).count() == 1
+
+
+def test_reaudit_a8_visits_stored_before_source_ids_are_recognised_not_copied(two_orgs):
+    """A deployed database (no source ids, no import record): replaying the workbook recognises each stored
+    visit by clinic, id and fixed fields, and creates nothing new."""
+    from app.services.dubai_seed_service import import_workbook
+    a = two_orgs["A"]
+    clinic = a["clinics"][1]
+    rows = [{"encounter_id": f"V-{_tag()}", "patient_name": "Synthetic", "patient_ref": f"P-{n}", "provider": "Fixture",
+             "specialty": "General", "date": "2026-11-28", "billing_status": "Paid", "cpt_code": "99213",
+             "billed_amount": 250.0} for n in range(3)]
+    with SessionLocal() as db:
+        for w in rows:
+            db.add(EncounterModel(id=w["encounter_id"], patient_id=w["patient_name"], patient_ref=w["patient_ref"],
+                                  provider_id=w["provider"], clinic_id=clinic, date=w["date"], type="General Consultation",
+                                  cpt_code=w["cpt_code"], billing_amount=w["billed_amount"], billing_status="Paid"))
+        db.commit()
+        result = import_workbook(db, clinic, rows)
+        assert (result["accepted"], result["repeats"], result["collisions"], result["changed"]) == (0, 3, [], [])
+        assert [e["id"] for e in result["encounters_data"]] == [w["encounter_id"] for w in rows]
+        stored = db.query(EncounterModel).filter(EncounterModel.clinic_id == clinic).all()
+        assert len(stored) == 3 and {e.source_id for e in stored} == {w["encounter_id"] for w in rows}
+        assert import_workbook(db, clinic, rows)["repeats"] == 3
+        assert db.query(EncounterModel).filter(EncounterModel.clinic_id == clinic).count() == 3
