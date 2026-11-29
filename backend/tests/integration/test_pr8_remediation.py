@@ -1168,3 +1168,88 @@ def test_reaudit_a8_visits_stored_before_source_ids_are_recognised_not_copied(tw
         assert len(stored) == 3 and {e.source_id for e in stored} == {w["encounter_id"] for w in rows}
         assert import_workbook(db, clinic, rows)["repeats"] == 3
         assert db.query(EncounterModel).filter(EncounterModel.clinic_id == clinic).count() == 3
+
+
+# ---------------------------------------------------------------- remediation review (ad8c6f2) leftovers
+
+def test_review_the_demo_seed_is_platform_only_and_counts_the_demo_clinic(two_orgs, platform, monkeypatch):
+    """Review item 3: an organization administrator cannot write the demo dataset into the demo
+    organization, and the answer counts the demo clinic only (not every tenant's encounters)."""
+    import app.services.dubai_seed_service as seed_service
+    from app.services.dubai_seed_service import DEMO_CLINIC_ID, DEMO_ORG_ID
+
+    denied = client.post(f"{API}/encounters/seed-dubai", headers=two_orgs["A"]["h"])
+    assert denied.status_code == 403, denied.text
+
+    added = []
+
+    def fake_seed(db):            # the real seed loads the full workbook; only the endpoint is under test
+        for _ in range(2):
+            added.append(f"DEMO-{_tag()}")
+            db.add(EncounterModel(id=added[-1], patient_id=f"P-{_tag()}", provider_id="DR-DEMO",
+                                  clinic_id=DEMO_CLINIC_ID, date="2026-11-28", type="Consultation"))
+        db.commit()
+    monkeypatch.setattr(seed_service, "seed_dubai_data", fake_seed)
+    _add_encounters({two_orgs["A"]["clinics"][0]: [100.0, 200.0, 300.0]})
+
+    r = client.post(f"{API}/encounters/seed-dubai", headers=platform)
+    db = SessionLocal()
+    try:
+        demo = db.query(EncounterModel).filter(EncounterModel.clinic_id == DEMO_CLINIC_ID).count()
+        everything = db.query(EncounterModel).count()
+        # The fixture rows are typed-in encounters in the shared demo clinic: remove them so later tests
+        # that count that clinic's imports see only real imports.
+        db.query(EncounterModel).filter(EncounterModel.id.in_(added)).delete(synchronize_session=False)
+        db.commit()
+    finally:
+        db.close()
+    assert r.status_code == 200, r.text
+    assert r.json()["encounters_count"] == demo and r.json()["clinic_id"] == DEMO_CLINIC_ID
+    assert everything > demo
+    rows = _audit("DEMO_DATASET_LOADED", clinic_id=DEMO_CLINIC_ID)
+    assert rows and rows[-1].org_id == DEMO_ORG_ID
+
+
+def test_review_pipeline_events_are_read_by_the_platform_only(two_orgs, platform):
+    """Pipeline events carry no organization or clinic, so their list, trace and statistics would show
+    every tenant's events: only the Platform Administrator reads them."""
+    h = two_orgs["A"]["h"]
+    for path in ("/pipeline/stats", "/pipeline/events", "/pipeline/events/any-event/trace"):
+        r = client.get(f"{API}{path}", headers=h)
+        assert r.status_code == 403, (path, r.text)
+    from app.models.event import OperationalEventModel as EventModel
+    r = client.get(f"{API}/pipeline/stats", headers=platform)
+    assert r.status_code == 200, r.text
+    db = SessionLocal()
+    try:
+        assert r.json()["total_events"] == db.query(EventModel).count()
+    finally:
+        db.close()
+    assert client.get(f"{API}/pipeline/events", headers=platform).status_code == 200
+
+
+def test_review_a_denied_role_check_closes_its_database_session(two_orgs, monkeypatch):
+    """Review item 4: the permission-denied audit row is written with the request's own session, and
+    every session the request opened is closed."""
+    import app.db.database as database
+    h = two_orgs["A"]["h"]                        # signed in before sessions are counted
+    opened, closed = [], set()
+    original = database.SessionLocal
+
+    def counting_session():
+        s = original()
+        opened.append(s)
+        real_close = s.close
+
+        def close():
+            closed.add(id(s))
+            real_close()
+        s.close = close
+        return s
+    monkeypatch.setattr(database, "SessionLocal", counting_session)
+    before = len(_audit("PERMISSION_DENIED", user_system=two_orgs["A"]["admin"]))
+    r = client.get(f"{API}/pipeline/stats", headers=h)
+    assert r.status_code == 403, r.text
+    monkeypatch.setattr(database, "SessionLocal", original)
+    assert opened and all(id(s) in closed for s in opened), "a session opened by the request was left open"
+    assert len(_audit("PERMISSION_DENIED", user_system=two_orgs["A"]["admin"])) == before + 1

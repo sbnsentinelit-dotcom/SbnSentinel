@@ -80,6 +80,7 @@ DENIAL_REASONS = [
 
 DEMO_ORG_ID = "ORG-UAE-01"
 DEMO_ORG_NAME = "Sentinel UAE Medical Center"
+DEMO_CLINIC_ID = "DXB-CLINIC-01"
 
 
 def ensure_demo_organization(db: Session):
@@ -267,7 +268,7 @@ def seed_dubai_data(db: Session):
     from app.core.config import get_deployment_currency
     curr = get_deployment_currency()
 
-    clinic_id = "DXB-CLINIC-01"
+    clinic_id = DEMO_CLINIC_ID
     clinic = db.query(ClinicModel).filter(ClinicModel.id == clinic_id).first()
     if not clinic:
         clinic = ClinicModel(

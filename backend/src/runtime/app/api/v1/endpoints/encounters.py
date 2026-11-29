@@ -344,29 +344,33 @@ def get_all_encounters(
 @router.post("/seed-dubai/", status_code=status.HTTP_200_OK)
 def trigger_seed_dubai(
     db: Session = Depends(get_db),
-    current_user: User = Depends(RoleChecker([
-        UserRole.SYSTEM_ADMINISTRATOR.value,
-        UserRole.ORGANIZATION_ADMINISTRATOR.value,
-        UserRole.CLINIC_MANAGER.value
-    ]))
+    current_user: User = Depends(RoleChecker([UserRole.SYSTEM_ADMINISTRATOR.value]))
 ):
     """
-    Explicit endpoint to seed or refresh the UAE Dubai clinic demo dataset (development/test only).
+    Seed or refresh the UAE Dubai demo clinic (development/test only). The dataset belongs to the
+    demo organization, so only the Platform Administrator may load it; an organization or clinic
+    administrator cannot write into another organization. The answer counts the demo clinic only.
     """
     from app.core.config import settings
     if getattr(settings, "ENVIRONMENT", "").upper() in ["PRODUCTION", "PROD"]:
         raise HTTPException(status_code=403, detail="Demo data seeding is permanently disabled in production.")
+    from app.core.access import record
+    from app.services.dubai_seed_service import DEMO_CLINIC_ID, DEMO_ORG_ID, seed_dubai_data
     try:
-        from app.services.dubai_seed_service import seed_dubai_data
         seed_dubai_data(db)
-        count = db.query(EncounterModel).count()
-        return {
-            "status": "success",
-            "message": f"Successfully seeded UAE Dubai dataset ({count} encounters).",
-            "encounters_count": count
-        }
     except Exception as e:
+        db.rollback()
         raise HTTPException(status_code=500, detail=f"Failed to seed Dubai data: {str(e)}")
+    count = db.query(EncounterModel).filter(EncounterModel.clinic_id == DEMO_CLINIC_ID).count()
+    record(db, current_user, "DEMO_DATASET_LOADED", "Encounters", org_id=DEMO_ORG_ID, clinic_id=DEMO_CLINIC_ID,
+           target_type="clinic", target_id=DEMO_CLINIC_ID, detail=f"{count} encounters in the demo clinic")
+    db.commit()
+    return {
+        "status": "success",
+        "message": f"Successfully seeded UAE Dubai dataset ({count} encounters).",
+        "encounters_count": count,
+        "clinic_id": DEMO_CLINIC_ID,
+    }
 
 
 @router.post("", response_model=EncounterResponse, status_code=status.HTTP_201_CREATED)

@@ -193,7 +193,8 @@ export const PatientFlowView: React.FC = () => {
   // Mode switcher: 'directory' (500 UAE Patients Master Dataset from Excel) vs 'queue'
   const [viewMode, setViewMode] = useState<'queue' | 'directory'>('directory');
   const [patientsList, setPatientsList] = useState<any[]>([]);
-  const [totalPatients, setTotalPatients] = useState(500);
+  // The total is what the server reports (X-Total-Count); nothing fixed is shown before it answers.
+  const [totalPatients, setTotalPatients] = useState(0);
   const [isLoadingPatients, setIsLoadingPatients] = useState(false);
   const [patientSearch, setPatientSearch] = useState('');
   const [emirateFilter, setEmirateFilter] = useState('All');
@@ -215,9 +216,11 @@ export const PatientFlowView: React.FC = () => {
       let res = await fetchWithAuth(`/api/v1/patients?${params.toString()}`);
       if (res && res.ok) {
         const totalHeader = res.headers.get('X-Total-Count');
-        if (totalHeader) setTotalPatients(parseInt(totalHeader, 10));
+        const headerTotal = totalHeader !== null ? parseInt(totalHeader, 10) : NaN;
         const data = await res.json();
-        setPatientsList(Array.isArray(data) ? data : []);
+        const rows = Array.isArray(data) ? data : [];
+        setPatientsList(rows);
+        setTotalPatients(Number.isFinite(headerTotal) ? headerTotal : rows.length);
       }
     } catch (e) {
       console.error("Failed to fetch patients directory:", e);
@@ -892,12 +895,12 @@ export const PatientFlowView: React.FC = () => {
             </span>
           </div>
           <h2 className="text-3xl font-extrabold text-white mb-1">
-            {viewMode === 'queue' ? 'Patient Waitlist & Flow' : 'UAE Patient Master Directory (500 Records)'}
+            {viewMode === 'queue' ? 'Patient Waitlist & Flow' : `UAE Patient Master Directory (${totalPatients} Records)`}
           </h2>
           <p className="text-sm text-white/70 font-medium">
             {viewMode === 'queue'
               ? 'Real-time tracking of patients across clinic locations.'
-              : 'Complete 500 UAE Patient Records with MRN, Nationalities, Emirates, Insurance Payers & Member IDs from master clinical spreadsheet.'}
+              : `Complete ${totalPatients} UAE Patient Records with MRN, Nationalities, Emirates, Insurance Payers & Member IDs from master clinical spreadsheet.`}
           </p>
         </div>
 
@@ -922,7 +925,7 @@ export const PatientFlowView: React.FC = () => {
                   : 'text-white/60 hover:text-white'
               }`}
             >
-              <Users className="w-3.5 h-3.5" /> 500 UAE Patients (Master Sheet)
+              <Users className="w-3.5 h-3.5" /> {totalPatients} UAE Patients (Master Sheet)
             </button>
           </div>
         </div>
@@ -935,7 +938,7 @@ export const PatientFlowView: React.FC = () => {
           <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
             <div className="bg-white/5 border border-white/10 p-4 rounded-[20px]">
               <p className="text-[10px] text-white/50 uppercase font-bold tracking-wider">Total Patients</p>
-              <p className="text-2xl font-black text-white mt-0.5">500 Records</p>
+              <p className="text-2xl font-black text-white mt-0.5">{totalPatients} Records</p>
             </div>
             <div className="bg-white/5 border border-white/10 p-4 rounded-[20px]">
               <p className="text-[10px] text-white/50 uppercase font-bold tracking-wider">Emirates Covered</p>
@@ -997,14 +1000,14 @@ export const PatientFlowView: React.FC = () => {
                     const csvContent = "data:text/csv;charset=utf-8," + [headers.join(','), ...rows.map(r => r.map(v => `"${String(v).replace(/"/g, '""')}"`).join(','))].join('\n');
                     const link = document.createElement("a");
                     link.setAttribute("href", encodeURI(csvContent));
-                    link.setAttribute("download", `sbn_sentinel_uae_patients_500_${new Date().toISOString().split('T')[0]}.csv`);
+                    link.setAttribute("download", `sbn_sentinel_uae_patients_${patientsList.length}_${new Date().toISOString().split('T')[0]}.csv`);
                     document.body.appendChild(link);
                     link.click();
                     document.body.removeChild(link);
                   }}
                   className="flex items-center gap-2 bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 text-white font-bold text-xs px-4 py-2.5 rounded-[12px] shadow-lg transition-transform active:scale-95 cursor-pointer"
                 >
-                  <Download className="w-4 h-4" /> Export CSV (500 Patients)
+                  <Download className="w-4 h-4" /> Export CSV ({patientsList.length} Patients)
                 </button>
               </div>
             </div>
@@ -1032,7 +1035,7 @@ export const PatientFlowView: React.FC = () => {
                     <tr>
                       <td colSpan={11} className="py-12 text-center text-white/50">
                         <div className="w-8 h-8 border-2 border-emerald-400 border-t-transparent rounded-full animate-spin mx-auto mb-2"></div>
-                        Loading 500 UAE Patient Records...
+                        Loading UAE Patient Records...
                       </td>
                     </tr>
                   ) : patientsList.length === 0 ? (

@@ -686,17 +686,18 @@ export const SuperAdminPanel: React.FC<SuperAdminProps> = ({ onLogout, user }) =
             <div className="bg-white/5 border border-white/10 rounded-2xl shadow-sm animate-in fade-in max-w-[1400px] mx-auto p-6">
               <h3 className="text-base font-bold text-white mb-6">Global Infrastructure Settings</h3>
               <div className="space-y-6 max-w-2xl">
+                <p className="text-xs font-bold text-amber-300">Not in V1: Platform Name, the LLM API key and the default LLM engine are not saved in this release. These fields are read-only.</p>
                 <div>
                   <label className="block text-sm font-bold text-white mb-2">Platform Name</label>
-                  <input type="text" defaultValue="SBN Sentinel" className="w-full border border-white/10 rounded-2xl px-4 py-3 text-sm focus:outline-none focus:border-[var(--color-surface-raised)] bg-white/5" />
+                  <input type="text" value="SBN Sentinel" readOnly disabled aria-label="Platform Name (Not in V1)" title="Not in V1" className="w-full border border-white/10 rounded-2xl px-4 py-3 text-sm focus:outline-none focus:border-[var(--color-surface-raised)] bg-white/5 opacity-50 cursor-not-allowed" />
                 </div>
                 <div>
                   <label className="block text-sm font-bold text-white mb-2">Master LLM API Key (OpenAI)</label>
-                  <input type="password" defaultValue="sk-sentinel-abcdef1234567890" className="w-full border border-white/10 rounded-2xl px-4 py-3 text-sm focus:outline-none focus:border-[var(--color-surface-raised)] bg-white/5" />
+                  <input type="text" value="" placeholder="Not configured (Not in V1)" readOnly disabled aria-label="Master LLM API Key (Not in V1)" title="Not in V1" className="w-full border border-white/10 rounded-2xl px-4 py-3 text-sm focus:outline-none focus:border-[var(--color-surface-raised)] bg-white/5 opacity-50 cursor-not-allowed" />
                 </div>
                 <div>
                   <label className="block text-sm font-bold text-white mb-2">Default LLM Engine</label>
-                  <select className="w-full border border-white/10 rounded-2xl px-4 py-3 text-sm focus:outline-none focus:border-[var(--color-surface-raised)] bg-white/5">
+                  <select disabled title="Not in V1" aria-label="Default LLM Engine (Not in V1)" className="w-full border border-white/10 rounded-2xl px-4 py-3 text-sm focus:outline-none focus:border-[var(--color-surface-raised)] bg-white/5 opacity-50 cursor-not-allowed">
                     <option className="bg-[var(--color-surface)] text-white">GPT-4o (Default)</option>
                     <option className="bg-[var(--color-surface)] text-white">Claude 3.5 Sonnet</option>
                   </select>

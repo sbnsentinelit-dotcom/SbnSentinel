@@ -35,10 +35,10 @@ class RoleChecker:
     def __init__(self, allowed_roles: List[str]):
         self.allowed_roles = [canonical_role(r) for r in allowed_roles]
 
-    def __call__(self, current_user: User = Depends(get_current_user)) -> User:
+    def __call__(self, current_user: User = Depends(get_current_user), db: Session = Depends(get_db)) -> User:
         if canonical_role(current_user.role) not in self.allowed_roles:
-            # SIAME & SES-008 Audit hook: Log permission denial
-            db = next(get_db())
+            # SIAME & SES-008 Audit hook: Log permission denial. The request's own session is used, so it
+            # is closed with the request (a session opened here with next(get_db()) was never closed).
             data_audit_engine._log_internal(
                 db,
                 user_system=current_user.email,
