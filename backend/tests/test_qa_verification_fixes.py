@@ -705,7 +705,17 @@ def test_workbook_clinics_endpoint_receipt_and_connectors():
         assert len(clinic["data_sources"]) > 0
         ds = clinic["data_sources"][0]
         assert ds.get("kind") == "workbook"
-        assert ds.get("records_count") == 789
+        # MS-001: the count is the clinic's recorded workbook imports, never a fixed number, and a clinic
+        # with nothing imported says so. Typed-in or generated visits in the shared demo clinic are not
+        # imports (PR #8 A8), so the reference is the import ledger, not every encounter of the clinic.
+        from sqlalchemy import func
+        from app.models.integration_evidence import DataImportModel
+        dxb = next(c for c in clinics if c["id"] == "DXB-CLINIC-01")["data_sources"][0]
+        imported = int(db.query(func.coalesce(func.sum(DataImportModel.accepted_count), 0))
+                       .filter(DataImportModel.clinic_id == "DXB-CLINIC-01", DataImportModel.source_kind == "workbook")
+                       .scalar())
+        assert dxb["records_count"] == imported
+        assert dxb["status"] == ("Imported" if imported else "Not configured")
         assert "sha256" in ds
 
 

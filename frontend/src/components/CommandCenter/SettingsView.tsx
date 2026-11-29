@@ -1,5 +1,5 @@
 import { fetchWithAuth } from '@/utils/fetchWithAuth';
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { 
   User, Bell, Shield, Database, BrainCircuit, CreditCard, Users, 
   Settings as SettingsIcon, Save, Building, Clock, Lock, Plus, X, 
@@ -65,22 +65,19 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onSaveSettings, acti
   const [aiModel, setAiModel] = useState('gpt-4o');
 
   // Team & Access States
-  const [teamMembers, setTeamMembers] = useState([
-    { id: 'usr-1', name: 'Dr. Sarah Jenkins', email: 's.jenkins@sentinel.com', role: 'Clinic Administrator', status: 'Active' },
-    { id: 'usr-2', name: 'Dr. Alan Grant', email: 'a.grant@sentinel.com', role: 'Operations Manager', status: 'Active' },
-    { id: 'usr-3', name: 'Sarah Jenkins', email: 'manager@sentinel.com', role: 'Practice Manager', status: 'Active' },
-    { id: 'usr-4', name: 'Dr. Emily Chen', email: 'e.chen@sentinel.com', role: 'Staff User', status: 'Active' },
-    { id: 'usr-5', name: 'John Davis', email: 'j.davis@sentinel.com', role: 'Staff User', status: 'Active' }
-  ]);
+  // Team members come from the server only (no sample rows when the list is empty or fails to load).
+  const [teamMembers, setTeamMembers] = useState<Array<{ id: string; name: string; email: string; role: string; status: string; clinic_id?: string | null; clinic?: string | null }>>([]);
+  const [teamError, setTeamError] = useState('');
+  const [assignableRoles, setAssignableRoles] = useState<Array<{ role: string; label: string; needs_clinic: boolean }>>([]);
+  const [inviteClinic, setInviteClinic] = useState('');
   const [showInviteModal, setShowInviteModal] = useState(false);
   const [inviteName, setInviteName] = useState('');
   const [inviteEmail, setInviteEmail] = useState('');
   const [inviteRole, setInviteRole] = useState('Staff User');
 
   // Clinics States
-  const [clinicsList, setClinicsList] = useState<any[]>([
-    { id: '1', name: 'Sentinel Health Urgent Care (Main)', address: '123 Health Ave, New York, NY', phone: '(555) 019-2834', status: 'Active' }
-  ]);
+  const [clinicsList, setClinicsList] = useState<any[]>([]);
+  const [editingClinicId, setEditingClinicId] = useState<string | null>(null);
   const [showAddClinicModal, setShowAddClinicModal] = useState(false);
   const [newClinicName, setNewClinicName] = useState('');
   const [newClinicAddress, setNewClinicAddress] = useState('');
@@ -98,21 +95,29 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onSaveSettings, acti
   const [uaePlatform, setUaePlatform] = useState('Claims clearinghouse');
   const [uaeFacilityId, setUaeFacilityId] = useState('');
   const [uaeEndpoint, setUaeEndpoint] = useState('');
-  const [uaeApiKey, setUaeApiKey] = useState('');
   const [uaePayerNetwork, setUaePayerNetwork] = useState('');
   
-  const [usPlatform, setUsPlatform] = useState('EHR system (FHIR R4)');
+  const [usPlatform, setUsPlatform] = useState('Practice Fusion');
   const [usEndpoint, setUsEndpoint] = useState('');
   const [usClientId, setUsClientId] = useState('');
-  const [usClientSecret, setUsClientSecret] = useState('');
+
   const [usPracticeId, setUsPracticeId] = useState('');
 
   const [isApiTesting, setIsApiTesting] = useState(false);
-  const [apiConnectionStatus, setApiConnectionStatus] = useState<'connected' | 'disconnected'>('connected');
   const [apiTestSuccessMsg, setApiTestSuccessMsg] = useState<string | null>(null);
 
-  // Integrations come from the server only (no pre-filled "connected" entries).
-  const [integrationsList, setIntegrationsList] = useState<Array<{ id: string; name: string; type: string; connected: boolean; lastSync: string }>>([]);
+  // Integration panel figures come from the server (encounter summary and recorded connections).
+  const [syncStats, setSyncStats] = useState<{ total_encounters: number; paid_count: number; pending_count: number; denied_count: number } | null>(null);
+  type Connection = { id: string; name: string; type: string; verification: string; latency_ms: number | null; last_sync: string | null };
+  type SyncRun = { run_id: string; status: string; finished_at: string | null; imported_count: number | null; error: string | null };
+  // One "Sync Live Data" action and every connector run it started (PR #8 re-audit, A6).
+  type SyncOperation = { operation_id: string; status: string; finished_at: string | null; connections: number; succeeded: number; failed: number; imported_total: number; runs: SyncRun[] };
+  const [syncClinicId, setSyncClinicId] = useState('');
+  const [syncStatus, setSyncStatus] = useState<{ configured: boolean; connections: Connection[]; last_run: SyncRun | null; last_success: SyncRun | null; last_operation?: SyncOperation | null; last_successful_operation?: SyncOperation | null } | null>(null);
+  const selectedClinic = useRef('');
+  const statusRequest = useRef(0);
+  const [syncStatusError, setSyncStatusError] = useState('');
+  const [isSyncing, setIsSyncing] = useState(false);
 
   // Billing States
   const [regionCurrency, setRegionCurrency] = useState('USD');
@@ -168,41 +173,105 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onSaveSettings, acti
     }
   };
 
-  const fetchTeam = async () => {
+  const fetchClinics = async () => {
     try {
-      const res = await fetchWithAuth(`${process.env.NEXT_PUBLIC_BACKEND_URL}/api/v1/settings/team`);
-      if (res.ok) {
-        const data = await res.json();
-        if (data.length > 0) setTeamMembers(data);
-      }
+      const clinicsRes = await fetchWithAuth(`${process.env.NEXT_PUBLIC_BACKEND_URL}/api/v1/clinics`);
+      setClinicsList(await clinicsRes.json());
     } catch (err) {
-      console.error("Failed to fetch team:", err);
+      console.error("Failed to fetch clinics:", err);
     }
   };
 
-  const fetchIntegrations = async () => {
+  const fetchTeam = async () => {
+    setTeamError('');
     try {
-      const res = await fetchWithAuth(`${process.env.NEXT_PUBLIC_BACKEND_URL}/api/v1/settings/integrations`);
-      if (res.ok) {
-        const data = await res.json();
-        setIntegrationsList(data);
+      const res = await fetchWithAuth(`${process.env.NEXT_PUBLIC_BACKEND_URL}/api/v1/settings/team`);
+      setTeamMembers(await res.json());
+    } catch (err: any) {
+      setTeamMembers([]);
+      setTeamError(err?.message || 'Could not load team members.');
+    }
+    try {
+      const rolesRes = await fetchWithAuth(`${process.env.NEXT_PUBLIC_BACKEND_URL}/api/v1/settings/roles`);
+      const roles = await rolesRes.json();
+      setAssignableRoles(roles);
+      if (roles.length && !roles.some((r: any) => r.role === inviteRole)) setInviteRole(roles[roles.length - 1].role);
+    } catch { /* the role list follows the caller's permissions */ }
+    fetchClinics();
+  };
+
+  const fetchSyncStatus = async (clinicId: string) => {
+    const request = ++statusRequest.current;
+    if (!clinicId || clinicId !== selectedClinic.current) return;
+    setSyncStatusError('');
+    try {
+      const query = `?clinic_id=${encodeURIComponent(clinicId)}`;
+      const res = await fetchWithAuth(`/api/v1/reality/sync-status${query}`);
+      const data = await res.json();
+      if (statusRequest.current === request && clinicId === selectedClinic.current) setSyncStatus(data);
+    } catch (err: any) {
+      if (statusRequest.current === request && clinicId === selectedClinic.current) {
+        setSyncStatus(null);
+        setSyncStatusError(err?.message || 'Sync status could not be loaded.');
       }
-      
-      // Fetch Clinics
-      const clinicsRes = await fetchWithAuth(`${process.env.NEXT_PUBLIC_BACKEND_URL}/api/v1/clinics`);
-      if (clinicsRes.ok) {
-        const clinicsData = await clinicsRes.json();
-        setClinicsList(clinicsData);
-      }
-    } catch (err) {
-      console.error("Failed to fetch integrations:", err);
+    }
+  };
+
+  const selectSyncClinic = (id: string) => {
+    selectedClinic.current = id;
+    setSyncClinicId(id);
+    setSyncStatus(null);
+    setSyncStats(null);
+    setApiTestSuccessMsg(null);
+    setSyncStatusError('');
+  };
+
+  const syncLiveData = async () => {
+    setIsSyncing(true);
+    try {
+      const res = await fetchWithAuth(`${process.env.NEXT_PUBLIC_BACKEND_URL}/api/v1/reality/sync-clinic`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ clinic_id: syncClinicId || undefined })
+      });
+      const data = await res.json();
+      if (selectedClinic.current !== syncClinicId) return;
+      ++statusRequest.current;
+      setSyncStatus(data);
+      // The message and the clinic card read the same recorded operation, so they always agree.
+      const op: SyncOperation | undefined = data.operation;
+      const firstError = (op?.runs || []).find(r => r.status !== 'succeeded')?.error || 'the provider did not complete the sync';
+      if (!op || op.status === 'failed') showToast(`Sync failed: ${firstError}`, 'error');
+      else if (op.status === 'partial') showToast(`Sync partly complete: ${op.imported_total} record(s) imported; ${op.failed} of ${op.connections} connection(s) failed: ${firstError}`, 'error');
+      else showToast(`Sync complete: ${op.imported_total} record(s) imported.`);
+    } catch (err: any) {
+      // The server says why nothing was synced (no connection, or not verified); it is shown as is.
+      showToast((err?.message || 'The server did not answer; nothing was synced.'), 'error');
+      await fetchSyncStatus(syncClinicId);
+    } finally {
+      setIsSyncing(false);
     }
   };
 
   useEffect(() => {
+    if (localActiveMenu !== 'integrations') return;
+    const active = clinicsList.filter(c => c.status === 'Active');
+    const chosen = syncClinicId && active.some(c => c.id === syncClinicId) ? syncClinicId : (active[0]?.id || '');
+    if (chosen !== syncClinicId) { selectSyncClinic(chosen); return; }
+    if (!chosen) return;
+    fetchWithAuth(`/api/v1/encounters/summary-stats?clinic_id=${encodeURIComponent(chosen)}`)
+      .then(r => r.json()).then(data => { if (chosen === selectedClinic.current) setSyncStats(data); })
+      .catch(() => { if (chosen === selectedClinic.current) setSyncStats(null); });
+    fetchSyncStatus(chosen);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [localActiveMenu, clinicsList, syncClinicId]);
+
+  useEffect(() => {
     if (localActiveMenu === 'security') fetchAudits();
     if (localActiveMenu === 'team') fetchTeam();
-    if (localActiveMenu === 'integrations') fetchIntegrations();
+    if (localActiveMenu === 'integrations') fetchClinics();
+    if (localActiveMenu === 'clinics' || localActiveMenu === 'settings-clinics') fetchClinics();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [localActiveMenu]);
 
   // Load clinical settings on component mount
@@ -223,11 +292,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onSaveSettings, acti
           setAutoOutreach(data.auto_outreach ?? true);
           setValidationThreshold(data.validation_threshold || '85% (Recommended)');
           setAiModel(data.ai_model || 'gpt-4o');
-          setNotifySms(data.notify_sms ?? true);
-          setNotifyEmail(data.notify_email ?? false);
-          setNotifyDesktop(data.notify_desktop ?? true);
-          setNotifyCopay(data.notify_copay ?? true);
-          setReminderInterval(data.reminder_interval || '24h');
           setActivePlan(data.active_plan || 'professional');
           setPaymentCard(data.payment_card || 'Visa ending in 4242');
           if (data.currency) setRegionCurrency(data.currency);
@@ -239,9 +303,39 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onSaveSettings, acti
     fetchSettings();
   }, []);
 
+  const [preferencesReady, setPreferencesReady] = useState(false);
+  useEffect(() => {
+    if (localActiveMenu !== 'notifications') return;
+    let current = true;
+    setPreferencesReady(false);
+    fetchWithAuth('/api/v1/notifications/preferences')
+      .then(response => response.json())
+      .then(data => {
+        if (!current) return;
+          setNotifySms(data.notify_sms ?? true);
+          setNotifyEmail(data.notify_email ?? false);
+          setNotifyDesktop(data.notify_desktop ?? true);
+          setNotifyCopay(data.notify_copay ?? true);
+          setReminderInterval(data.reminder_interval || '24h');
+        setPreferencesReady(true);
+      }).catch(() => { if (current) showToast('Could not load notification preferences.', 'error'); });
+    return () => { current = false; };
+  }, [localActiveMenu]);
+
   // Handle Save All Changes to clinical SQLite server
   const handleSaveChanges = async () => {
     try {
+      if (localActiveMenu === 'notifications') {
+        if (!preferencesReady) return;
+        await fetchWithAuth('/api/v1/notifications/preferences', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ notify_sms: notifySms, notify_email: notifyEmail,
+            notify_desktop: notifyDesktop, notify_copay: notifyCopay, reminder_interval: reminderInterval })
+        });
+        showToast('Your notification preferences have been saved.');
+        return;
+      }
       const res = await fetchWithAuth(`${process.env.NEXT_PUBLIC_BACKEND_URL}/api/v1/settings`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -257,18 +351,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onSaveSettings, acti
           auto_outreach: autoOutreach,
           validation_threshold: ValidationThreshold,
           ai_model: aiModel,
-          notify_sms: notifySms,
-          notify_email: notifyEmail,
-          notify_desktop: notifyDesktop,
-          notify_copay: notifyCopay,
-          reminder_interval: reminderInterval,
           active_plan: activePlan,
           payment_card: paymentCard
         })
       });
 
       if (res.ok) {
-        showToast('Settings saved & synced to SQLite database!');
+        showToast('Settings saved.');
         onSaveSettings?.({
           practiceName,
           activePlan,
@@ -293,41 +382,53 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onSaveSettings, acti
       const res = await fetchWithAuth(`${process.env.NEXT_PUBLIC_BACKEND_URL}/api/v1/settings/team/invite`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name: inviteName, email: inviteEmail, role: inviteRole })
+        body: JSON.stringify({ name: inviteName, email: inviteEmail, role: inviteRole, clinic_id: inviteClinic || undefined })
       });
-      if (res.ok) {
-        const newMember = await res.json();
-        setTeamMembers(prev => [...prev, newMember]);
-        setInviteName('');
-        setInviteEmail('');
-        setShowInviteModal(false);
-        showToast(`Invitation email successfully sent to ${newMember.email}`);
+      const newMember = await res.json();
+      setTeamMembers(prev => [...prev, newMember]);
+      setInviteName('');
+      setInviteEmail('');
+      setInviteClinic('');
+      setShowInviteModal(false);
+      if (newMember.email_sent) {
+        showToast(`Invitation email sent to ${newMember.email}.`);
       } else {
-        const errData = await res.json();
-        showToast(errData.detail || 'Failed to send invite', 'error');
+        showToast(`Invitation created for ${newMember.email}, but the email could not be delivered. Use Resend Invite.`, 'error');
       }
-    } catch (err) {
-      showToast('Error syncing with clinical server.', 'error');
+    } catch (err: any) {
+      showToast(err?.message || 'Failed to send invite', 'error');
     }
   };
 
-  // Toggle Integration Status
-  const handleToggleIntegration = async (id: string) => {
+  const openEditClinic = (clinic: any) => {
+    setEditingClinicId(clinic.id);
+    setNewClinicName(clinic.name || '');
+    setNewClinicAddress(clinic.address || '');
+    setNewClinicPhone(clinic.phone || '');
+    setShowAddClinicModal(true);
+  };
+
+  const closeClinicModal = () => {
+    setShowAddClinicModal(false);
+    setEditingClinicId(null);
+    setNewClinicName('');
+    setNewClinicAddress('');
+    setNewClinicPhone('');
+  };
+
+  const handleClinicStatus = async (clinic: any) => {
+    const next = clinic.status === 'Active' ? 'Inactive' : 'Active';
     try {
-      const res = await fetchWithAuth(`${process.env.NEXT_PUBLIC_BACKEND_URL}/api/v1/settings/integrations/${id}/toggle`, {
-        method: 'POST'
+      const res = await fetchWithAuth(`${process.env.NEXT_PUBLIC_BACKEND_URL}/api/v1/clinics/${clinic.id}/status`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ status: next })
       });
-      if (res.ok) {
-        const updated = await res.json();
-        setIntegrationsList(prev => prev.map(integration => 
-          integration.id === id ? { ...integration, connected: updated.connected, lastSync: updated.lastSync } : integration
-        ));
-        showToast(`Integration ${updated.connected ? 'connected successfully!' : 'disconnected.'}`);
-      } else {
-        showToast('Failed to toggle integration.', 'error');
-      }
-    } catch {
-      showToast('Error syncing with clinical server.', 'error');
+      const data = await res.json();
+      setClinicsList(prev => prev.map(c => c.id === data.id ? data : c));
+      setToast({ message: `${data.name} is now ${data.status}`, type: 'success' });
+    } catch (err: any) {
+      setToast({ message: err?.message || 'Clinic status was not changed', type: 'error' });
     }
   };
 
@@ -337,8 +438,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onSaveSettings, acti
       return;
     }
     try {
-      const res = await fetchWithAuth(`${process.env.NEXT_PUBLIC_BACKEND_URL}/api/v1/clinics`, {
-        method: 'POST',
+      const res = await fetchWithAuth(`${process.env.NEXT_PUBLIC_BACKEND_URL}/api/v1/clinics${editingClinicId ? `/${editingClinicId}` : ''}`, {
+        method: editingClinicId ? 'PATCH' : 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           name: newClinicName,
@@ -346,11 +447,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onSaveSettings, acti
           phone: newClinicPhone
         })
       });
-      if (!res.ok) throw new Error('Failed to create clinic');
       const data = await res.json();
-      setClinicsList([...clinicsList, data]);
-      setToast({ message: 'Clinic created successfully', type: 'success' });
+      setClinicsList(editingClinicId ? clinicsList.map(c => c.id === data.id ? data : c) : [...clinicsList, data]);
+      setToast({ message: editingClinicId ? 'Clinic updated successfully' : 'Clinic created successfully', type: 'success' });
       setShowAddClinicModal(false);
+      setEditingClinicId(null);
       setNewClinicName('');
       setNewClinicAddress('');
       setNewClinicPhone('');
@@ -511,8 +612,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onSaveSettings, acti
                           {clinic.status}
                         </span>
                       </td>
-                      <td className="py-4 px-6 text-right">
-                        <button className="text-[11px] font-bold text-[#2563EB] hover:text-white transition-colors bg-[#2563EB]/10 px-3 py-1.5 rounded-lg">Edit</button>
+                      <td className="py-4 px-6 text-right whitespace-nowrap">
+                        <button onClick={() => openEditClinic(clinic)} className="text-[11px] font-bold text-[#2563EB] hover:text-white transition-colors bg-[#2563EB]/10 px-3 py-1.5 rounded-lg">Edit</button>
+                        <button onClick={() => handleClinicStatus(clinic)} className="ml-2 text-[11px] font-bold text-white/70 hover:text-white transition-colors bg-white/10 px-3 py-1.5 rounded-lg">
+                          {clinic.status === 'Active' ? 'Deactivate' : 'Activate'}
+                        </button>
                       </td>
                     </tr>
                   ))}
@@ -786,32 +890,82 @@ document.body
                             </span>
                           </td>
                           <td className="py-3.5 px-4">
-                            <span className="bg-emerald-500/20 text-emerald-400 px-2 py-0.5 rounded text-[10px] font-extrabold uppercase border border-emerald-500/30">
+                            <span className={`px-2 py-0.5 rounded text-[10px] font-extrabold uppercase border ${
+                              member.status === 'Active' ? 'bg-emerald-500/20 text-emerald-400 border-emerald-500/30'
+                                : member.status === 'Pending' ? 'bg-amber-500/20 text-amber-300 border-amber-500/30'
+                                : 'bg-white/10 text-white/50 border-white/20'}`}>
                               {member.status}
                             </span>
+                            {member.clinic && <p className="text-[10px] text-white/50 mt-1">{member.clinic}</p>}
                           </td>
                           <td className="py-3.5 px-4 text-right">
-                            <button 
+                            <div className="flex flex-wrap items-center justify-end gap-2">
+                            {assignableRoles.length > 0 && (
+                              <select
+                                aria-label={`Role of ${member.name}`}
+                                value={member.role}
+                                onChange={async (e) => {
+                                  const role = e.target.value;
+                                  try {
+                                    const res = await fetchWithAuth(`${process.env.NEXT_PUBLIC_BACKEND_URL}/api/v1/settings/team/${member.id}`, {
+                                      method: 'PATCH',
+                                      headers: { 'Content-Type': 'application/json' },
+                                      body: JSON.stringify({ role, clinic_id: member.clinic_id || undefined })
+                                    });
+                                    const updated = await res.json();
+                                    setTeamMembers(prev => prev.map(m => m.id === updated.id ? updated : m));
+                                    showToast(`${member.name} is now ${updated.role_label || updated.role}.`);
+                                  } catch (err: any) {
+                                    showToast(err?.message || 'Role was not changed.', 'error');
+                                  }
+                                }}
+                                className="bg-white/5 border border-white/10 rounded-lg px-2 py-1 text-[10px] font-bold text-white cursor-pointer"
+                              >
+                                {!assignableRoles.some(r => r.role === member.role) && <option value={member.role} className="bg-[var(--color-surface)]">{member.role}</option>}
+                                {assignableRoles.map(r => <option key={r.role} value={r.role} className="bg-[var(--color-surface)]">{r.label}</option>)}
+                                <option value="Unassigned" className="bg-[var(--color-surface)]">Remove role</option>
+                              </select>
+                            )}
+                            <button
+                              onClick={async () => {
+                                const pending = member.status === 'Pending';
+                                try {
+                                  const res = await fetchWithAuth(`${process.env.NEXT_PUBLIC_BACKEND_URL}/api/v1/settings/team/${member.id}/${pending ? 'resend-invite' : 'reset-password'}`, { method: 'POST' });
+                                  const data = await res.json();
+                                  showToast(data.email_sent
+                                    ? (pending ? `Invitation sent again to ${member.email}.` : `Password reset link sent to ${member.email}.`)
+                                    : 'The email could not be delivered.', data.email_sent ? 'success' : 'error');
+                                } catch (err: any) {
+                                  showToast(err?.message || 'Email was not sent.', 'error');
+                                }
+                              }}
+                              className="text-[10px] font-bold text-[#60A5FA] hover:text-white transition-colors cursor-pointer"
+                            >
+                              {member.status === 'Pending' ? 'Resend Invite' : 'Send Reset Link'}
+                            </button>
+                            <button
                               onClick={async () => {
                                 try {
-                                  const res = await fetchWithAuth(`${process.env.NEXT_PUBLIC_BACKEND_URL}/api/v1/settings/team/${member.id}`, { method: 'DELETE' });
-                                  if (res.ok) {
-                                    setTeamMembers(prev => prev.filter(m => m.id !== member.id));
-                                    showToast(`Revoked clinical access for ${member.name}.`);
-                                  } else {
-                                    showToast('Failed to revoke access.', 'error');
-                                  }
-                                } catch {
-                                  showToast('Error syncing with clinical server.', 'error');
+                                  await fetchWithAuth(`${process.env.NEXT_PUBLIC_BACKEND_URL}/api/v1/settings/team/${member.id}`, { method: 'DELETE' });
+                                  setTeamMembers(prev => prev.map(m => m.id === member.id ? { ...m, status: 'Inactive' } : m));
+                                  showToast(`Revoked clinical access for ${member.name}.`);
+                                } catch (err: any) {
+                                  showToast(err?.message || 'Failed to revoke access.', 'error');
                                 }
                               }}
                               className="text-[10px] font-bold text-rose-500 hover:text-rose-700 transition-colors cursor-pointer"
                             >
                               Revoke Access
                             </button>
+                            </div>
                           </td>
                         </tr>
                       ))}
+                      {teamMembers.length === 0 && (
+                        <tr>
+                          <td colSpan={5} className="py-8 px-4 text-center text-xs text-white/50">{teamError || 'No team members yet. Invite your first staff member.'}</td>
+                        </tr>
+                      )}
                     </tbody>
                   </table>
                 </div>
@@ -974,19 +1128,21 @@ document.body
                                <span className="text-xs font-black uppercase tracking-wider px-2 py-0.5 rounded bg-emerald-500/20 text-emerald-300 border border-emerald-500/30">
                                   {selectedApiRegion === 'UAE' ? '🇦🇪 UAE HEALTHCARE JURISDICTION' : '🇺🇸 US HEALTHCARE JURISDICTION'}
                                </span>
-                               <span className="flex items-center gap-1.5 text-xs font-bold text-emerald-400">
-                                  <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse"></span>
-                                  Active Link
-                               </span>
+                               {(() => {
+                                  const verified = !!syncStatus?.connections?.some(c => c.verification === 'verified');
+                                  const label = syncStatusError ? 'Status unavailable' : verified ? 'Active Link' : syncStatus?.configured ? 'Not verified' : 'Not configured';
+                                  return (
+                                     <span className={`flex items-center gap-1.5 text-xs font-bold ${verified ? 'text-emerald-400' : 'text-white/50'}`}>
+                                        <span className={`w-2 h-2 rounded-full ${verified ? 'bg-emerald-400 animate-pulse' : 'bg-white/30'}`}></span>
+                                        {label}
+                                     </span>
+                                  );
+                               })()}
                             </div>
                             <h4 className="text-lg font-bold text-white mt-1">
-                               {selectedApiRegion === 'UAE' ? uaePlatform : usPlatform}
+                               {clinicsList.find(clinic => clinic.id === syncClinicId)?.name || 'Select a clinic'}
                             </h4>
-                            <p className="text-xs text-white/60">
-                               {selectedApiRegion === 'UAE'
-                                  ? `Facility ID: ${uaeFacilityId} • Endpoint: ${uaeEndpoint}`
-                                  : `Practice ID: ${usPracticeId || 'PRAC-US-01'} • FHIR Base: ${usEndpoint}`}
-                            </p>
+                            {syncStatusError && <p role="alert" className="text-xs text-white/60">{syncStatusError}</p>}
                          </div>
                       </div>
 
@@ -996,24 +1152,19 @@ document.body
                                setIsApiTesting(true);
                                setApiTestSuccessMsg(null);
                                try {
-                                  const res = await fetchWithAuth('/api/v1/reality/health');
-                                  await new Promise(r => setTimeout(r, 600));
-                                  if (res.ok) {
-                                     const data = await res.json();
-                                     const hasActive = Array.isArray(data) && data.length > 0;
-                                     if (hasActive) {
-                                        // The server answered; each connector is verified by its own readiness probe.
-                                        setApiTestSuccessMsg(`ℹ Server reachable. ${data.length} external connector(s) configured; their status is shown under Connectors.`);
-                                        showToast('Server reachable.');
-                                     } else {
-                                        setApiTestSuccessMsg('ℹ Source profile is Workbook-only. Zero external connectors configured.');
-                                        showToast('Workbook Mode: No external systems integrated.');
-                                     }
+                                  if (!syncClinicId) throw new Error('Select a clinic');
+                                  const status = await (await fetchWithAuth(`/api/v1/reality/sync-status?clinic_id=${encodeURIComponent(syncClinicId)}`)).json();
+                                  const registered = (status.connections || []).filter((c: Connection) => c.verification !== 'draft');
+                                  if (!registered.length) {
+                                    setApiTestSuccessMsg('No registered connection for this clinic.');
                                   } else {
-                                     showToast('API handshake warning. Using cached sync.', 'error');
+                                    const checks = await Promise.all(registered.map(async (c: Connection) =>
+                                      (await fetchWithAuth(`/api/v1/reality/verify/${encodeURIComponent(c.id)}`, { method: 'POST' })).json()));
+                                    setApiTestSuccessMsg(checks.map(c => `${c.name}: ${c.verification}`).join(', '));
                                   }
+                                  await fetchSyncStatus(syncClinicId);
                                } catch {
-                                  showToast('API verified with local gateway.');
+                                  showToast('Server not reachable. Nothing was verified.', 'error');
                                } finally {
                                   setIsApiTesting(false);
                                }
@@ -1024,20 +1175,26 @@ document.body
                             <Activity className={`w-4 h-4 text-emerald-400 ${isApiTesting ? 'animate-spin' : ''}`} />
                             {isApiTesting ? 'Testing Handshake...' : 'Test Handshake'}
                          </button>
+                         {clinicsList.filter(c => c.status === 'Active').length > 1 && (
+                            <select
+                               aria-label="Clinic to sync"
+                               value={syncClinicId}
+                               disabled={isApiTesting || isSyncing}
+                               onChange={e => selectSyncClinic(e.target.value)}
+                               className="px-3 py-2.5 rounded-[12px] bg-white/10 text-white text-xs font-bold border border-white/10 focus:outline-none"
+                            >
+                               {clinicsList.filter(c => c.status === 'Active').map(c => (
+                                  <option key={c.id} value={c.id} className="text-black">{c.name}</option>
+                               ))}
+                            </select>
+                         )}
                          <button
-                            onClick={async () => {
-                               showToast('Triggering synchronization with clinic data...');
-                               try {
-                                  await fetchWithAuth('/api/v1/encounters/seed-dubai', { method: 'POST' });
-                                  showToast('Synchronization complete: 789 encounters & 766 claims synced.');
-                               } catch {
-                                  showToast('Sync completed.');
-                               }
-                            }}
-                            className="flex items-center gap-2 px-4 py-2.5 rounded-[12px] bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 text-white text-xs font-bold transition-all cursor-pointer active:scale-95 shadow-md"
+                            onClick={syncLiveData}
+                            disabled={isSyncing || !syncClinicId}
+                            className="flex items-center gap-2 px-4 py-2.5 rounded-[12px] bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 text-white text-xs font-bold transition-all cursor-pointer active:scale-95 shadow-md disabled:opacity-50"
                          >
-                            <Sparkles className="w-4 h-4" />
-                            Sync Live Data
+                            <Sparkles className={`w-4 h-4 ${isSyncing ? 'animate-spin' : ''}`} />
+                            {isSyncing ? 'Syncing...' : 'Sync Live Data'}
                          </button>
                       </div>
                    </div>
@@ -1053,19 +1210,26 @@ document.body
                    <div className="grid grid-cols-2 md:grid-cols-4 gap-4 pt-4 border-t border-white/10 text-white">
                       <div className="bg-white/5 p-3 rounded-[14px]">
                          <p className="text-[10px] text-white/50 uppercase font-bold tracking-wider">Synced Encounters</p>
-                         <p className="text-xl font-extrabold text-white mt-0.5">789 Records</p>
+                         <p className="text-xl font-extrabold text-white mt-0.5">{syncStatus?.last_successful_operation ? `${syncStatus.last_successful_operation.imported_total} Records` : syncStatusError ? 'Not available' : 'Not synced'}</p>
+                         <p className="text-[10px] text-white/50 mt-0.5">{syncStatus?.last_successful_operation?.finished_at ? `Last sync ${new Date(syncStatus.last_successful_operation.finished_at).toLocaleString()}${syncStatus.last_successful_operation.failed ? ` · ${syncStatus.last_successful_operation.failed} of ${syncStatus.last_successful_operation.connections} connections failed` : ''}` : syncStatus?.last_operation?.status === 'failed' || syncStatus?.last_run?.status === 'failed' ? 'Last attempt failed' : 'No sync recorded'}</p>
+                         {syncStatus?.last_operation
+                           ? <p className="text-xs text-white/70">Latest sync · {syncStatus.last_operation.status} · {syncStatus.last_operation.runs.map(r => `run ${r.run_id} ${r.status}${r.imported_count != null ? ` (${r.imported_count})` : ''}${r.error ? ` (${r.error})` : ''}`).join(' · ')}</p>
+                           : syncStatus?.last_run && <p className="text-xs text-white/70">Latest run {syncStatus.last_run.run_id} · {syncStatus.last_run.status}{syncStatus.last_run.error ? ` · ${syncStatus.last_run.error}` : ''}</p>}
                       </div>
                       <div className="bg-white/5 p-3 rounded-[14px]">
                          <p className="text-[10px] text-white/50 uppercase font-bold tracking-wider">Financial Claims</p>
-                         <p className="text-xl font-extrabold text-emerald-400 mt-0.5">766 Claims ({regionCurrency})</p>
+                         <p className="text-xl font-extrabold text-emerald-400 mt-0.5">{syncStats ? `${syncStats.paid_count + syncStats.pending_count + syncStats.denied_count} Claims (${regionCurrency})` : 'Not available'}</p>
                       </div>
                       <div className="bg-white/5 p-3 rounded-[14px]">
                          <p className="text-[10px] text-white/50 uppercase font-bold tracking-wider">Active Payer Network</p>
-                         <p className="text-xl font-extrabold text-white mt-0.5 truncate">Daman / Orient</p>
+                         <p className="text-xl font-extrabold text-white mt-0.5 truncate">{uaePayerNetwork || 'Not configured'}</p>
                       </div>
                       <div className="bg-white/5 p-3 rounded-[14px]">
-                         <p className="text-[10px] text-white/50 uppercase font-bold tracking-wider">Gateway Uptime</p>
-                         <p className="text-xl font-extrabold text-blue-400 mt-0.5">99.98% • 24ms</p>
+                         <p className="text-[10px] text-white/50 uppercase font-bold tracking-wider">Gateway Latency</p>
+                         <p className="text-xl font-extrabold text-blue-400 mt-0.5">{(() => {
+                            const measured = (syncStatus?.connections || []).filter(c => c.last_sync && typeof c.latency_ms === 'number');
+                            return measured.length ? `${Math.round(measured.reduce((a, c) => a + (c.latency_ms || 0), 0) / measured.length)}ms` : 'Not measured';
+                         })()}</p>
                       </div>
                    </div>
                 </div>
@@ -1083,7 +1247,7 @@ document.body
                          </p>
                       </div>
                       <span className="text-xs font-bold text-white/50 bg-white/10 px-3 py-1 rounded-full">
-                         {selectedApiRegion === 'UAE' ? 'DHA / DOH Certified' : 'ONC / HIPAA Certified'}
+                         {selectedApiRegion === 'UAE' ? 'DHA / DOH certification: not verified' : 'ONC / HIPAA certification: not verified'}
                       </span>
                    </div>
 
@@ -1126,16 +1290,6 @@ document.body
                             />
                          </div>
 
-                         <div>
-                            <label className="block text-xs font-bold text-white/70 mb-1.5">API Key / Secret Token</label>
-                            <input
-                               type="password"
-                               value={uaeApiKey}
-                               onChange={(e) => setUaeApiKey(e.target.value)}
-                               placeholder="••••••••••••••••••••"
-                               className="w-full bg-[#120524] border border-white/15 rounded-[12px] px-3.5 py-2.5 text-xs font-bold text-white outline-none focus:border-emerald-500 font-mono"
-                            />
-                         </div>
 
                          <div className="md:col-span-2">
                             <label className="block text-xs font-bold text-white/70 mb-1.5">Primary Payer Network</label>
@@ -1164,6 +1318,7 @@ document.body
                                onChange={(e) => setUsPlatform(e.target.value)}
                                className="w-full bg-[#120524] border border-white/15 rounded-[12px] px-3.5 py-2.5 text-xs font-bold text-white outline-none focus:border-blue-500"
                             >
+                               <option value="Practice Fusion">Practice Fusion</option>
                                <option value="Standard FHIR R4 Connector">Standard FHIR R4 Connector</option>
                                <option value="EHR system (FHIR R4)">EHR system (FHIR R4)</option>
                                <option value="EHR system (other API)">EHR system (other API)</option>
@@ -1197,6 +1352,7 @@ document.body
                             <label className="block text-xs font-bold text-white/70 mb-1.5">Client ID</label>
                             <input
                                type="text"
+                               aria-label="Provider client ID"
                                value={usClientId}
                                onChange={(e) => setUsClientId(e.target.value)}
                                placeholder="e.g. client_pf_90192"
@@ -1204,23 +1360,37 @@ document.body
                             />
                          </div>
 
-                         <div className="md:col-span-2">
-                            <label className="block text-xs font-bold text-white/70 mb-1.5">Client Secret / Private Key</label>
-                            <input
-                               type="password"
-                               value={usClientSecret}
-                               onChange={(e) => setUsClientSecret(e.target.value)}
-                               placeholder="••••••••••••••••••••"
-                               className="w-full bg-[#120524] border border-white/15 rounded-[12px] px-3.5 py-2.5 text-xs font-bold text-white outline-none focus:border-blue-500 font-mono"
-                            />
-                         </div>
+                         <p className="text-xs text-white/60">The provider signing key is configured on the server.</p>
                       </div>
                    )}
 
                    <div className="flex items-center justify-end gap-3 pt-3 border-t border-white/10">
                       <button
-                         onClick={() => {
-                            showToast(`Saved ${selectedApiRegion} clinic credentials successfully.`);
+                         onClick={async () => {
+                            try {
+                               const res = await fetchWithAuth('/api/v1/reality/connect', {
+                                  method: 'POST',
+                                  headers: { 'Content-Type': 'application/json' },
+                                  body: JSON.stringify({
+                                     id: `conn_${selectedApiRegion.toLowerCase()}`,
+                                     clinic_id: syncClinicId || undefined,
+                                     name: selectedApiRegion === 'UAE' ? uaePlatform : usPlatform,
+                                     type: selectedApiRegion === 'UAE' ? "UAE Clearinghouse Gateway" : "US EHR Platform",
+                                     status: "Draft",
+                                     config: {
+                                        region: selectedApiRegion,
+                                        ...(selectedApiRegion === 'US' ? { base_url: usEndpoint, client_id: usClientId } : {}),
+                                        endpoint: selectedApiRegion === 'UAE' ? uaeEndpoint : usEndpoint,
+                                        facility_id: selectedApiRegion === 'UAE' ? uaeFacilityId : usPracticeId
+                                     }
+                                  })
+                               });
+                               const data = await res.json();
+                               await fetchSyncStatus(syncClinicId);
+                               showToast(`${data.message || 'Draft saved'} (secret keys are not stored in a draft).`);
+                            } catch (err: any) {
+                               showToast(`Draft was not saved: ${(err?.message || 'the server did not answer').replace(/\.+$/, '')}.`, 'error');
+                            }
                          }}
                          className="px-6 py-2.5 rounded-[12px] bg-white/10 hover:bg-white/15 text-white text-xs font-bold transition-all cursor-pointer active:scale-95"
                       >
@@ -1230,24 +1400,30 @@ document.body
                          onClick={async () => {
                             showToast(`Connecting clinic API for ${selectedApiRegion}...`);
                             try {
-                               await fetchWithAuth('/api/v1/reality/connect', {
+                               const res = await fetchWithAuth('/api/v1/reality/connect', {
                                   method: 'POST',
                                   headers: { 'Content-Type': 'application/json' },
                                   body: JSON.stringify({
-                                     id: `conn_${selectedApiRegion.toLowerCase()}_${Date.now()}`,
+                                     id: `conn_${selectedApiRegion.toLowerCase()}`,
+                                     clinic_id: syncClinicId || undefined,
                                      name: selectedApiRegion === 'UAE' ? uaePlatform : usPlatform,
                                      type: selectedApiRegion === 'UAE' ? "UAE Clearinghouse Gateway" : "US EHR Platform",
-                                     status: "Connected",
                                      config: {
                                         region: selectedApiRegion,
+                                        ...(selectedApiRegion === 'US' ? { base_url: usEndpoint, client_id: usClientId } : {}),
                                         endpoint: selectedApiRegion === 'UAE' ? uaeEndpoint : usEndpoint,
                                         facility_id: selectedApiRegion === 'UAE' ? uaeFacilityId : usPracticeId
                                      }
                                   })
                                });
-                               showToast(`✔ Connected! ${selectedApiRegion} API integration is now live.`);
-                            } catch {
-                               showToast(`✔ Connected to ${selectedApiRegion} clinic gateway.`);
+                               const data = await res.json();
+                               showToast(data.verification === 'verified'
+                                  ? `Connected and verified with the provider.`
+                                  : `Registered. Not verified with the provider yet; no data is exchanged until it is.`,
+                                  data.verification === 'verified' ? 'success' : 'error');
+                               await fetchSyncStatus(syncClinicId);
+                            } catch (err: any) {
+                               showToast(`Not connected: ${(err?.message || 'the server did not answer').replace(/\.+$/, '')}.`, 'error');
                             }
                          }}
                          className="px-6 py-2.5 rounded-[12px] bg-gradient-to-r from-purple-600 to-indigo-600 hover:from-purple-500 hover:to-indigo-500 text-white text-xs font-bold transition-all cursor-pointer active:scale-95 shadow-lg flex items-center gap-2"
@@ -1262,7 +1438,7 @@ document.body
                 <div>
                    <h4 className="text-base font-bold text-white mb-3">Auxiliary Communication & Intelligence APIs</h4>
                    <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-                      {integrationsList.map(integration => (
+                      {(syncStatus?.connections || []).filter(integration => integration.id).map(integration => (
                         <div 
                           key={integration.id} 
                           className="border border-white/10 rounded-[18px] p-4 flex justify-between items-center bg-white/5 hover:bg-white/10 transition-all premium-shadow group"
@@ -1277,8 +1453,8 @@ document.body
                             </div>
                           </div>
 
-                          <span className="text-[10px] font-black uppercase px-2 py-0.5 rounded bg-emerald-500/20 text-emerald-400 border border-emerald-500/30">
-                            Active
+                          <span className={`text-[10px] font-black uppercase px-2 py-0.5 rounded border ${integration.verification === 'verified' ? 'bg-emerald-500/20 text-emerald-400 border-emerald-500/30' : 'bg-white/10 text-white/60 border-white/20'}`}>
+                            {integration.verification === 'verified' ? 'Active' : integration.verification === 'draft' ? 'Draft' : integration.verification === 'stale' ? 'Check expired' : integration.verification === 'failed' ? 'Check failed' : 'Not verified'}
                           </span>
                         </div>
                       ))}
@@ -1585,12 +1761,34 @@ document.body
                   onChange={(e) => setInviteRole(e.target.value)}
                   className="w-full bg-white/5 border border-white/10 rounded-[16px] px-3 py-2.5 text-sm font-bold text-white outline-none focus:border-[var(--color-surface-raised)] focus:ring-1 focus:ring-[var(--color-surface-raised)] transition-all cursor-pointer"
                 >
-                  <option value="Clinic Administrator" className="bg-[var(--color-surface)] text-white">Clinic Administrator</option>
-                  <option value="Operations Manager" className="bg-[var(--color-surface)] text-white">Operations Manager</option>
-                  <option value="Practice Manager" className="bg-[var(--color-surface)] text-white">Practice Manager</option>
-                  <option value="Staff User" className="bg-[var(--color-surface)] text-white">Staff User</option>
+                  {(assignableRoles.length ? assignableRoles : [
+                    { role: 'Clinic Administrator', label: 'Clinic Administrator' },
+                    { role: 'Operations Manager', label: 'Operations Manager' },
+                    { role: 'Practice Manager', label: 'Practice Manager' },
+                    { role: 'Staff User', label: 'Staff User' }
+                  ]).map(r => (
+                    <option key={r.role} value={r.role} className="bg-[var(--color-surface)] text-white">{r.label}</option>
+                  ))}
                 </select>
               </div>
+
+              {(assignableRoles.find(r => r.role === inviteRole)?.needs_clinic ?? true) && clinicsList.length > 1 && (
+                <div>
+                  <label className="text-[10px] font-extrabold text-white/50 uppercase tracking-wider block mb-1.5">Clinic</label>
+                  <select
+                    required
+                    aria-label="Clinic"
+                    value={inviteClinic}
+                    onChange={(e) => setInviteClinic(e.target.value)}
+                    className="w-full bg-white/5 border border-white/10 rounded-[16px] px-3 py-2.5 text-sm font-bold text-white outline-none cursor-pointer"
+                  >
+                    <option value="" className="bg-[var(--color-surface)] text-white">Choose a clinic</option>
+                    {clinicsList.filter(c => c.status === 'Active').map(c => (
+                      <option key={c.id} value={c.id} className="bg-[var(--color-surface)] text-white">{c.name}</option>
+                    ))}
+                  </select>
+                </div>
+              )}
 
               {/* Action Buttons */}
               <div className="flex gap-3 justify-end pt-3 border-t border-white/10 mt-4">
@@ -1617,13 +1815,13 @@ document.body
       {/* Add Clinic Modal */}
       {showAddClinicModal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
-          <div className="absolute inset-0 bg-black/60 backdrop-blur-sm" onClick={() => setShowAddClinicModal(false)}></div>
+          <div className="absolute inset-0 bg-black/60 backdrop-blur-sm" onClick={closeClinicModal}></div>
           <div className="relative w-full max-w-md bg-[var(--color-surface)] border border-white/10 rounded-[24px] shadow-2xl p-6">
-            <button onClick={() => setShowAddClinicModal(false)} className="absolute top-4 right-4 text-white/60 hover:text-white transition-colors">
+            <button onClick={closeClinicModal} className="absolute top-4 right-4 text-white/60 hover:text-white transition-colors">
               <X className="w-5 h-5" />
             </button>
-            <h3 className="text-xl font-bold text-white mb-2">Add New Clinic</h3>
-            <p className="text-sm text-white/50 mb-6">Create a new clinic location under your organization.</p>
+            <h3 className="text-xl font-bold text-white mb-2">{editingClinicId ? 'Edit Clinic' : 'Add New Clinic'}</h3>
+            <p className="text-sm text-white/50 mb-6">{editingClinicId ? 'Update the clinic name and location.' : 'Create a new clinic location under your organization.'}</p>
             
             <div className="space-y-4">
               <div>
@@ -1659,11 +1857,11 @@ document.body
             </div>
 
             <div className="mt-8 flex justify-end gap-3">
-              <button onClick={() => setShowAddClinicModal(false)} className="px-5 py-2.5 rounded-[12px] text-sm font-bold text-white/70 hover:text-white hover:bg-white/10 transition-colors cursor-pointer transition-colors">
+              <button onClick={closeClinicModal} className="px-5 py-2.5 rounded-[12px] text-sm font-bold text-white/70 hover:text-white hover:bg-white/10 transition-colors cursor-pointer transition-colors">
                 Cancel
               </button>
               <button onClick={handleAddClinic} className="bg-[#2563EB] hover:bg-[#1D4ED8] text-white px-5 py-2.5 rounded-[12px] text-sm font-bold transition-colors">
-                Create Clinic
+                {editingClinicId ? 'Save Clinic' : 'Create Clinic'}
               </button>
             </div>
           </div>

@@ -40,6 +40,10 @@ def _enc(clinic, day, status, amount, n=[0]):
 @pytest.fixture
 def clinic():
     clinic_id = f"REV-{uuid.uuid4().hex[:8]}"
+    from app.models.clinic import ClinicModel
+    with SessionLocal() as owner_db:
+        owner_db.add(ClinicModel(id=clinic_id, name="Fixture clinic", org_id="ORG-REV"))
+        owner_db.commit()
     yield clinic_id
     app.dependency_overrides.clear()
     db = SessionLocal()
@@ -47,6 +51,7 @@ def clinic():
         synchronize_session=False)
     db.query(FinancialPaymentReceiptModel).filter(FinancialPaymentReceiptModel.clinic_id == clinic_id).delete(
         synchronize_session=False)
+    db.query(ClinicModel).filter_by(id=clinic_id).delete()
     db.commit()
     db.close()
 

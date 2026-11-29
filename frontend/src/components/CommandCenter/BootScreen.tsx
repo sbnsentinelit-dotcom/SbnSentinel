@@ -1,4 +1,6 @@
 'use client';
+import { authStorage, clearLogin } from '@/utils/authStorage';
+
 import React, { useEffect, useState } from 'react';
 import { Activity, CheckCircle2, ShieldAlert } from 'lucide-react';
 import { IAKLogo } from '../Brand/IAKLogo';
@@ -27,14 +29,14 @@ export const BootScreen: React.FC<BootScreenProps> = ({ onComplete }) => {
         if (!isMounted) return;
 
         // Fire off readiness check concurrently while animation starts
-        const token = localStorage.getItem('token');
+        const token = authStorage().getItem('token');
         fetch(`${process.env.NEXT_PUBLIC_BACKEND_URL || ''}/api/v1/health/ready`, {
           headers: token ? { Authorization: `Bearer ${token}` } : {},
           cache: 'no-store'
         })
           .then(async res => {
             if (res.status === 401 || res.status === 403) {
-              localStorage.removeItem('token');
+              clearLogin();
               window.location.href = '/';
               return;
             }

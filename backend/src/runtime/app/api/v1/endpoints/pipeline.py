@@ -8,8 +8,12 @@ from pydantic import BaseModel, Field
 from datetime import datetime
 
 from app.services.processing_orchestrator import processing_orchestrator
-from app.api.deps import get_current_user
-from app.models.user import User
+from app.api.deps import RoleChecker, get_current_user
+from app.models.user import User, UserRole
+
+# Pipeline events carry no organization or clinic, so reading them (list, trace, statistics) would show
+# every tenant's events. Only the Platform Administrator may read them.
+platform_only = RoleChecker([UserRole.SYSTEM_ADMINISTRATOR.value])
 
 router = APIRouter()
 
@@ -107,7 +111,7 @@ def list_events(
         event_type: Optional[str] = Query(
             default=None,
             description="Filter by type: EHR, Phone, Email"),
-        current_user: User = Depends(get_current_user),
+        current_user: User = Depends(platform_only),
 ):
     """
     Returns a paginated list of recent pipeline events.
@@ -123,7 +127,7 @@ def list_events(
 @router.get("/events/{event_id}/trace", summary="Get full observability trace for an event")
 def get_event_trace(
     event_id: str,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(platform_only),
 ):
     """
     Returns the complete processing trace for a single event.
@@ -143,14 +147,14 @@ def get_event_trace(
 
 @router.get("/stats", summary="SES-002 Pipeline statistics")
 def pipeline_stats(
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(platform_only),
 ):
     """
     Returns aggregate statistics about the event processing pipeline.
     Shows counts by state, priority, type, and average processing time.
     """
     from app.db.database import SessionLocal
-    from app.models.event import EventModel
+    from app.models.event import OperationalEventModel as EventModel   # the class was never named EventModel
     from sqlalchemy import func
 
     db = SessionLocal()

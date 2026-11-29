@@ -40,7 +40,7 @@ class ConnectorManager:
             # Enforce dynamic loading via IntegrationRegistry
             from app.integrations.core.registry import registry
 
-            config = db_connector.config or {}
+            config = {**(db_connector.config or {}), "_registered_connection": True}
             config["id"] = db_connector.id
 
             # Use SecretProvider or secure vault in real implementation
@@ -48,7 +48,7 @@ class ConnectorManager:
             # Do not overload access_token as private_key!
 
             adapter = registry.create(
-                vendor_id=db_connector.name,
+                vendor_id=db_connector.vendor_id or db_connector.name,
                 config=config
             )
 
@@ -69,7 +69,7 @@ class ConnectorManager:
             if result.get("status") == "Success":
                 sste.execute_transition(db_connector, "Connector", "Healthy")
                 db_connector.last_sync = datetime.utcnow()
-                db_connector.latency_ms = int(result.get("duration_ms", 50))
+                db_connector.latency_ms = result.get("duration_ms")
                 db_connector.failure_code = None
             else:
                 sste.execute_transition(db_connector, "Connector", "Warning")  # Transient failure state

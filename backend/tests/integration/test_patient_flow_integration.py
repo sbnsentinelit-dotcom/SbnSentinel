@@ -89,11 +89,16 @@ def clinic():
     ensure_rooms(db, clinic_id)
     db.commit()
     db.close()
+    from app.models.clinic import ClinicModel
+    with SessionLocal() as owner_db:
+        owner_db.add(ClinicModel(id=clinic_id, name="Fixture clinic", org_id="ORG-PF"))
+        owner_db.commit()
     yield clinic_id
     app.dependency_overrides.clear()
     db = SessionLocal()
     for model in (VisitEventModel, PatientFlowActionModel, ClinicRoomModel, EncounterModel):
         db.query(model).filter(model.clinic_id == clinic_id).delete()
+    db.query(ClinicModel).filter_by(id=clinic_id).delete()
     db.commit()
     db.close()
 
@@ -348,4 +353,6 @@ def test_generated_day_is_consistent_with_the_waiting_room_rule(clinic):
     assert review["seen"] + review["waiting"] + review["left"] == len(states)
     for row in review["rows"]:
         if row["status"] == "waiting":
-            assert row["handoff"] in ("Sent, acceptance pending", "Unconfirmed")
+            # A waiting patient can have a handoff that is sent, accepted by the consultation team (the
+            # patient has not moved yet) or unconfirmed; which one depends on the time the day is read.
+            assert row["handoff"] in ("Sent, acceptance pending", "Accepted", "Unconfirmed")

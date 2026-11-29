@@ -160,16 +160,14 @@ def legacy_encounter_query(db: Session):
 @router.get("/summary-stats")
 def get_encounter_summary_stats(
     clinic_id: Optional[str] = Query(None),
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_scoped_user)
 ):
     """
-    Lightning-fast SQL aggregated metrics across encounters for high-speed dashboard loading.
+    SQL aggregated encounter metrics for the clinics in the caller's scope (MS-001): one clinic when
+    named (and visible), otherwise every clinic the caller may see. An empty scope counts zero.
     """
-    target_clinic = clinic_id or "DXB-CLINIC-01"
-    base = legacy_encounter_query(db)
-    query = base.filter(EncounterModel.clinic_id == target_clinic)
-    if clinic_id is None and query.count() == 0:
-        query = base
+    query = scoped_encounter_query(db, current_user, clinic_id)
     total_count = query.count()
 
     total_charges = query.with_entities(func.coalesce(func.sum(EncounterModel.billing_amount), 0.0)).scalar() or 0.0
@@ -187,22 +185,35 @@ def get_encounter_summary_stats(
     }
 
 
+def authorized_clinics(db: Session, current_user: User, clinic_id: Optional[str] = None):
+    """The clinic ids whose encounters the caller may use (None = every clinic, for the platform role
+    only). A chosen clinic outside that set is "not found". Every encounter read and write starts
+    here, before search, dates, pagination or totals (MS-001 / PR #8 A1)."""
+    from app.core.access import visible_clinic_ids
+    ids = visible_clinic_ids(db, current_user)
+    if clinic_id:
+        if ids is not None and clinic_id not in ids:
+            raise HTTPException(status_code=404, detail="Clinic not found")
+        return [clinic_id]
+    return ids
+
+
 def scoped_encounter_query(db: Session, current_user: User, clinic_id: Optional[str] = None):
-    """Encounters the caller may see: own clinic for front desk / clinic managers, the requested or own
-    clinic for other roles, everything (or the requested clinic) for System Administrators."""
+    """Encounters the caller may see: the authorized clinic set (or the one chosen clinic in it)."""
     query = legacy_encounter_query(db)
-    if current_user and getattr(current_user, 'role', None) != UserRole.SYSTEM_ADMINISTRATOR.value:
-        effective_clinic = clinic_id or getattr(current_user, 'clinic_id', None)
-        if getattr(current_user, 'role', None) in [UserRole.FRONT_DESK.value, UserRole.CLINIC_MANAGER.value]:
-            if getattr(current_user, 'clinic_id', None):
-                query = query.filter(EncounterModel.clinic_id == current_user.clinic_id)
-            else:
-                query = query.filter(EncounterModel.clinic_id == "UNASSIGNED_FORCE_FAIL")
-        elif effective_clinic:
-            query = query.filter(EncounterModel.clinic_id == effective_clinic)
-    elif clinic_id:
-        query = query.filter(EncounterModel.clinic_id == clinic_id)
+    ids = authorized_clinics(db, current_user, clinic_id)
+    if ids is not None:
+        query = query.filter(EncounterModel.clinic_id.in_(ids or ["__none__"]))
     return query
+
+
+def encounter_in_scope(db: Session, current_user: User, encounter_id: str) -> EncounterModel:
+    """One encounter, only when it belongs to a clinic the caller may use; otherwise 404."""
+    enc = db.query(EncounterModel).filter(EncounterModel.id == encounter_id).first()
+    ids = authorized_clinics(db, current_user) if enc is not None else None
+    if enc is None or (ids is not None and enc.clinic_id not in ids):
+        raise HTTPException(status_code=404, detail="Encounter record not found")
+    return enc
 
 
 def _period_bounds(period: Optional[str]):
@@ -333,29 +344,33 @@ def get_all_encounters(
 @router.post("/seed-dubai/", status_code=status.HTTP_200_OK)
 def trigger_seed_dubai(
     db: Session = Depends(get_db),
-    current_user: User = Depends(RoleChecker([
-        UserRole.SYSTEM_ADMINISTRATOR.value,
-        UserRole.ORGANIZATION_ADMINISTRATOR.value,
-        UserRole.CLINIC_MANAGER.value
-    ]))
+    current_user: User = Depends(RoleChecker([UserRole.SYSTEM_ADMINISTRATOR.value]))
 ):
     """
-    Explicit endpoint to seed or refresh the UAE Dubai clinic demo dataset (development/test only).
+    Seed or refresh the UAE Dubai demo clinic (development/test only). The dataset belongs to the
+    demo organization, so only the Platform Administrator may load it; an organization or clinic
+    administrator cannot write into another organization. The answer counts the demo clinic only.
     """
     from app.core.config import settings
     if getattr(settings, "ENVIRONMENT", "").upper() in ["PRODUCTION", "PROD"]:
         raise HTTPException(status_code=403, detail="Demo data seeding is permanently disabled in production.")
+    from app.core.access import record
+    from app.services.dubai_seed_service import DEMO_CLINIC_ID, DEMO_ORG_ID, seed_dubai_data
     try:
-        from app.services.dubai_seed_service import seed_dubai_data
         seed_dubai_data(db)
-        count = db.query(EncounterModel).count()
-        return {
-            "status": "success",
-            "message": f"Successfully seeded UAE Dubai dataset ({count} encounters).",
-            "encounters_count": count
-        }
     except Exception as e:
+        db.rollback()
         raise HTTPException(status_code=500, detail=f"Failed to seed Dubai data: {str(e)}")
+    count = db.query(EncounterModel).filter(EncounterModel.clinic_id == DEMO_CLINIC_ID).count()
+    record(db, current_user, "DEMO_DATASET_LOADED", "Encounters", org_id=DEMO_ORG_ID, clinic_id=DEMO_CLINIC_ID,
+           target_type="clinic", target_id=DEMO_CLINIC_ID, detail=f"{count} encounters in the demo clinic")
+    db.commit()
+    return {
+        "status": "success",
+        "message": f"Successfully seeded UAE Dubai dataset ({count} encounters).",
+        "encounters_count": count,
+        "clinic_id": DEMO_CLINIC_ID,
+    }
 
 
 @router.post("", response_model=EncounterResponse, status_code=status.HTTP_201_CREATED)
@@ -373,11 +388,9 @@ def create_encounter(
         raise HTTPException(status_code=403, detail="Read-Only Auditor cannot create encounters")
 
     effective_clinic = encounter_in.clinic_id or getattr(current_user, 'clinic_id', None)
-    if current_user.role != UserRole.SYSTEM_ADMINISTRATOR.value:
-        if not effective_clinic:
-            raise HTTPException(status_code=400, detail="Missing required clinic facility for encounter")
-        if hasattr(current_user, 'clinic_id') and current_user.clinic_id and effective_clinic != current_user.clinic_id:
-            raise HTTPException(status_code=403, detail="Cannot create encounter for another clinic facility")
+    if not effective_clinic:
+        raise HTTPException(status_code=400, detail="Missing required clinic facility for encounter")
+    authorized_clinics(db, current_user, effective_clinic)      # 404 outside the caller's clinics
 
     existing = db.query(EncounterModel).filter(EncounterModel.id == encounter_in.id).first()
     if existing:
@@ -425,14 +438,7 @@ def get_encounter_journey(
     Returns encounter stages, timestamps, patient details, MRN, provider, department, insurance with clinic scope check.
     Enforces positive facility membership, preserves recorded timestamps without dynamic generation, and defaults missing insurance to 'Unknown'.
     """
-    enc = db.query(EncounterModel).filter(EncounterModel.id == encounter_id).first()
-    if not enc:
-        raise HTTPException(status_code=404, detail="Encounter record not found")
-
-    if current_user.role != UserRole.SYSTEM_ADMINISTRATOR.value:
-        user_clinic = getattr(current_user, 'clinic_id', None)
-        if not user_clinic or not enc.clinic_id or enc.clinic_id != user_clinic:
-            raise HTTPException(status_code=403, detail="Cannot access encounter belonging to another clinic facility")
+    enc = encounter_in_scope(db, current_user, encounter_id)
 
     # Visits with events: stages, times, status and wait come from the recorded events.
     from app.services.patient_flow_service import journey_for_visit
@@ -499,14 +505,7 @@ def update_encounter(
         # charting (notes, diagnosis, medications) stays editable.
         raise HTTPException(status_code=403, detail="Encounter status is read-only in workbook integration profile (Report 05 §05.6)")
 
-    enc = db.query(EncounterModel).filter(EncounterModel.id == encounter_id).first()
-    if not enc:
-        raise HTTPException(status_code=404, detail="Encounter record not found")
-
-    if current_user.role != UserRole.SYSTEM_ADMINISTRATOR.value:
-        user_clinic = getattr(current_user, 'clinic_id', None)
-        if not user_clinic or not enc.clinic_id or enc.clinic_id != user_clinic:
-            raise HTTPException(status_code=403, detail="Cannot modify encounter belonging to another clinic facility")
+    enc = encounter_in_scope(db, current_user, encounter_id)
 
     # A visit's flow status comes from its events. A person reports a change through
     # POST /patient-flow/visits/{id}/status, which records it as an event with the actor.
@@ -590,13 +589,7 @@ def delete_encounter(
     if current_user.role == UserRole.READ_ONLY_AUDITOR.value:
         raise HTTPException(status_code=403, detail="Read-Only Auditor cannot delete encounters")
 
-    enc = db.query(EncounterModel).filter(EncounterModel.id == encounter_id).first()
-    if not enc:
-        raise HTTPException(status_code=404, detail="Encounter record not found")
-
-    if current_user.role != UserRole.SYSTEM_ADMINISTRATOR.value:
-        if hasattr(current_user, 'clinic_id') and current_user.clinic_id and enc.clinic_id and enc.clinic_id != current_user.clinic_id:
-            raise HTTPException(status_code=403, detail="Cannot delete encounter belonging to another clinic facility")
+    enc = encounter_in_scope(db, current_user, encounter_id)
 
     db.delete(enc)
     db.commit()

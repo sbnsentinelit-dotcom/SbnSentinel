@@ -1,3 +1,5 @@
+
+import { authStorage } from '@/utils/authStorage';
 import React, { useState, useEffect } from 'react';
 import { createPortal } from 'react-dom';
 import { fetchWithAuth } from '@/utils/fetchWithAuth';
@@ -35,7 +37,7 @@ export const ClinicalLogsView: React.FC = () => {
     const defaults = ['City Heart - Dr Jenkins', 'Vijay Maurya'];
     if (typeof window !== 'undefined') {
       try {
-        const saved = localStorage.getItem('user');
+        const saved = authStorage().getItem('user');
         if (saved) {
           const parsed = JSON.parse(saved);
           if (parsed.full_name) defaults.unshift(parsed.full_name);
@@ -48,7 +50,7 @@ export const ClinicalLogsView: React.FC = () => {
   useEffect(() => {
     const fetchDoctors = async () => {
       try {
-        const userRole = typeof window !== 'undefined' ? localStorage.getItem('userRole') : '';
+        const userRole = typeof window !== 'undefined' ? authStorage().getItem('userRole') : '';
         if (userRole === 'super_admin') {
           const res = await fetchWithAuth(`${process.env.NEXT_PUBLIC_BACKEND_URL}/api/v1/super-admin/users`);
           if (res.ok) {
@@ -63,7 +65,8 @@ export const ClinicalLogsView: React.FC = () => {
   }, []);
 
   const [isSeeding, setIsSeeding] = useState(false);
-  const [totalEncounters, setTotalEncounters] = useState(789);
+  // The total is what the server reports; nothing is shown before it answers.
+  const [totalEncounters, setTotalEncounters] = useState(0);
   const [isLoadingLogs, setIsLoadingLogs] = useState(false);
 
   const fetchEncounters = async (targetPage = currentPage, search = searchTerm) => {
@@ -78,11 +81,13 @@ export const ClinicalLogsView: React.FC = () => {
       let response = await fetchWithAuth(`/api/v1/encounters?${params.toString()}`);
       if (response && response.ok) {
         const totalHeader = response.headers.get('X-Total-Count');
-        if (totalHeader) setTotalEncounters(parseInt(totalHeader, 10));
+        const headerTotal = totalHeader !== null ? parseInt(totalHeader, 10) : NaN;
 
         const data = await response.json();
         if (Array.isArray(data)) {
           setEncounters(data);
+          // Without the header, count only what the server returned (never a fixed number).
+          setTotalEncounters(Number.isFinite(headerTotal) ? headerTotal : data.length);
           return;
         }
       }
@@ -104,8 +109,12 @@ export const ClinicalLogsView: React.FC = () => {
       setIsSeeding(true);
       const res = await fetchWithAuth('/api/v1/encounters/seed-dubai', { method: 'POST' });
       if (res.ok) {
+        const result = await res.json().catch(() => null);
         await fetchEncounters(1, '');
-        showToast('Successfully synchronized 789 UAE clinical encounters.');
+        const loaded = typeof result?.encounters_count === 'number' ? result.encounters_count : null;
+        showToast(loaded === null
+          ? 'UAE clinical encounters synchronized.'
+          : `Successfully synchronized ${loaded} UAE clinical encounters.`);
       } else {
         const errData = await res.json().catch(() => null);
         showToast(errData?.detail || 'Seeding failed. Check server permissions.', 'error');
@@ -692,7 +701,7 @@ export const ClinicalLogsView: React.FC = () => {
                         className="inline-flex items-center gap-2 px-4 py-2.5 bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 text-white text-xs font-bold rounded-[12px] shadow-lg transition-all active:scale-95 cursor-pointer disabled:opacity-50"
                       >
                         <Sparkles className="w-4 h-4" />
-                        {isSeeding ? "Syncing UAE Clinical Records..." : "Load UAE Clinic Dataset (789 Records)"}
+                        {isSeeding ? "Syncing UAE Clinical Records..." : "Load UAE Clinic Dataset"}
                       </button>
                     </td>
                   </tr>

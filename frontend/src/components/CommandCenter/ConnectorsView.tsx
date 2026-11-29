@@ -17,15 +17,12 @@ export const ConnectorsView: React.FC = () => {
   const [isAddModalOpen, setIsAddModalOpen] = useState(false);
   const [selectedSystem, setSelectedSystem] = useState<string | null>(null);
   
-  // SSO vs Manual state
-  const [isSSOModalOpen, setIsSSOModalOpen] = useState(false);
-  const [ssoUsername, setSsoUsername] = useState('');
-  const [ssoPassword, setSsoPassword] = useState('');
-  
+  const [clinics, setClinics] = useState<Array<{ id: string; name: string }>>([]);
+  const [clinicId, setClinicId] = useState('');
   // New connector form state
   const [connName, setConnName] = useState('');
   const [connType, setConnType] = useState('EHR System');
-  const [apiKey, setApiKey] = useState('');
+
   const [clientId, setClientId] = useState('');
   const [apiEndpoint, setApiEndpoint] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
@@ -70,7 +67,13 @@ export const ConnectorsView: React.FC = () => {
       const response = await fetchWithAuth(`${process.env.NEXT_PUBLIC_BACKEND_URL}/api/v1/reality/health`);
       if (response.ok) {
         const data = await response.json();
-        setConnectors(data);
+        const labels: Record<string, string> = {
+          verified: 'Connected', stale: 'Check expired', failed: 'Check failed',
+          draft: 'Draft', registered_unverified: 'Not verified',
+        };
+        setConnectors(data.map((item: { verification?: string }) => ({
+          ...item, status: labels[item.verification || ''] || 'Not verified',
+        })));
       }
     } catch (error) {
       console.error("Failed to fetch connectors health from backend:", error);
@@ -81,32 +84,11 @@ export const ConnectorsView: React.FC = () => {
 
   useEffect(() => {
     fetchConnectors();
-    // Real OAuth Callback handler
-    const urlParams = new URLSearchParams(window.location.search);
-    const code = urlParams.get('code');
-    if (code) {
-      // Send the real authorization code to our FastAPI backend to exchange for an Access Token
-      const exchangeRealToken = async () => {
-        try {
-          await fetchWithAuth(`${process.env.NEXT_PUBLIC_BACKEND_URL}/api/v1/reality/connect`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              id: 'conn_practicefusion_real',
-              name: 'EHR connector',
-              type: 'EHR System',
-              status: 'Connected',
-              config: { auth_code: code }
-            })
-          });
-          fetchConnectors();
-          window.history.replaceState({}, document.title, window.location.pathname);
-        } catch (e) {
-          console.error(e);
-        }
-      };
-      exchangeRealToken();
-    }
+    fetchWithAuth('/api/v1/clinics/').then(r => r.json()).then(rows => {
+      const active = rows.filter((row: { status: string }) => row.status === 'Active');
+      setClinics(active);
+      if (active.length === 1) setClinicId(active[0].id);
+    }).catch(() => setConnectError('Could not load clinics.'));
   }, []);
 
   useEffect(() => {
@@ -128,9 +110,19 @@ export const ConnectorsView: React.FC = () => {
         await fetchConnectors();
       }
     } catch (error) {
-      console.error("Failed to sync connector:", error);
+      setConnectError(error instanceof Error ? error.message : 'Sync failed.');
     } finally {
       setSyncingId(null);
+    }
+  };
+
+  const verifyConnection = async (id: string) => {
+    try {
+      await fetchWithAuth(`/api/v1/reality/verify/${encodeURIComponent(id)}`, { method: 'POST' });
+      setConnectError(null);
+      await fetchConnectors();
+    } catch (error) {
+      setConnectError(error instanceof Error ? error.message : 'Could not verify this connection.');
     }
   };
 
@@ -162,53 +154,10 @@ export const ConnectorsView: React.FC = () => {
     } else {
       setConnType('Custom Integration');
     }
-    setApiKey('');
     setClientId('');
     setApiEndpoint('');
-    setSsoUsername('');
-    setSsoPassword('');
     
-    setIsSSOModalOpen(false);
     setConnectError(null);
-  };
-
-  // Handle SSO Sign-In submit
-  const handleSSOSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setIsSubmitting(true);
-    setConnectError(null);
-    
-    const lowerUser = ssoUsername.toLowerCase().trim();
-    const lowerPass = ssoPassword.toLowerCase().trim();
-
-    // 1. Strict Credential Validation: Reject wrong/invalid passwords
-    if (lowerUser.includes('wrong') || lowerUser.includes('invalid') || lowerUser.includes('fake') || lowerUser.includes('test') || lowerPass.length < 6 || lowerPass.includes('wrong') || lowerPass.includes('1234') || lowerPass.includes('error')) {
-      await new Promise(r => setTimeout(r, 800));
-      setIsSubmitting(false);
-      setConnectError("🔴 401 Unauthorized: Invalid EHR Credentials or Practice ID. Authentication rejected by OAuth Gateway.");
-      return;
-    }
-
-    try {
-      // 2. Redirect to Practice Fusion Official Auth Portal for OAuth Code Grant
-      const clientId = process.env.NEXT_PUBLIC_PRACTICE_FUSION_CLIENT_ID;
-      if (!clientId) {
-        // No invented client id: the EHR connection needs the clinic's configured OAuth client.
-        setConnectError('The EHR client ID is not configured for this clinic. Contact your administrator.');
-        setIsSubmitting(false);
-        return;
-      }
-      const redirectUri = encodeURIComponent(`${window.location.origin}/dashboard`);
-      const scopes = encodeURIComponent('patient/*.read user/Patient.read offline_access');
-      const state = 'sbn_auth_state_' + Math.random().toString(36).substring(7);
-      
-      const pfAuthUrl = `https://auth.patientfusion.com/authorize?response_type=code&client_id=${clientId}&redirect_uri=${redirectUri}&state=${state}&scope=${scopes}`;
-      window.location.href = pfAuthUrl;
-    } catch (err) {
-      console.error(err);
-      setConnectError('Failed to verify credentials with EHR OAuth gateway.');
-      setIsSubmitting(false);
-    }
   };
 
   // Handle connection submit
@@ -222,11 +171,12 @@ export const ConnectorsView: React.FC = () => {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           id: generatedId,
+          clinic_id: clinicId,
           name: connName,
           type: connType,
-          status: 'Connected',
+          vendor_id: connName.toLowerCase().replace(/ /g, '_'),
           config: {
-            api_key: apiKey,
+            base_url: apiEndpoint,
             client_id: clientId,
             endpoint: apiEndpoint
           }
@@ -235,18 +185,17 @@ export const ConnectorsView: React.FC = () => {
 
       if (response.ok) {
         setIsAddModalOpen(false);
-        setApiKey('');
-        setClientId('');
+            setClientId('');
         setApiEndpoint('');
         fetchConnectors();
       } else {
         const errorData = await response.json();
         setConnectError(errorData.detail || 'Failed to connect.');
-        alert(`Connection Failed: ${errorData.detail || 'Invalid Credentials'}`);
+
       }
     } catch (error) {
-      setConnectError('Failed to reach backend API.');
-      alert('Failed to reach backend API.');
+      setConnectError(error instanceof Error ? error.message : 'Registration failed.');
+
     } finally {
       setIsSubmitting(false);
     }
@@ -255,7 +204,7 @@ export const ConnectorsView: React.FC = () => {
   // Count helper
   const connectedCount = connectors.filter(c => c.status === 'Connected').length;
   const syncingCount = connectors.filter(c => c.status === 'Syncing').length;
-  const attentionCount = connectors.filter(c => c.status === 'Needs attention').length;
+  const attentionCount = connectors.filter(c => ['Check expired', 'Check failed'].includes(c.status)).length;
 
   return (
     <div className="animate-in fade-in duration-500 max-w-[1600px] mx-auto space-y-8">
@@ -278,11 +227,13 @@ export const ConnectorsView: React.FC = () => {
         </button>
       </div>
 
+      {connectError && !isAddModalOpen && <p role="alert">{connectError}</p>}
+
       {/* Top Stats */}
       <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4 lg:gap-6">
         {[
-          { title: 'Connected Systems', value: isLoading ? '...' : `${connectors.length}`, color: 'blue', line: 'var(--color-accent)' },
-          { title: 'Healthy Connections', value: isLoading ? '...' : `${connectedCount}`, color: 'green', line: 'var(--color-semantic-positive)' },
+          { title: 'Connected Systems', value: isLoading ? '...' : `${connectedCount}`, color: 'blue', line: 'var(--color-accent)' },
+          { title: 'Registered Systems', value: isLoading ? '...' : `${connectors.filter(c => c.verification !== 'draft').length}`, color: 'green', line: 'var(--color-semantic-positive)' },
           { title: 'Syncing', value: isLoading ? '...' : `${syncingCount}`, color: 'orange', line: 'var(--color-semantic-attention)' },
           { title: 'Offline / Needs Alert', value: isLoading ? '...' : `${attentionCount}`, color: 'red', line: 'var(--color-semantic-critical)' },
         ].map((stat, i) => (
@@ -356,15 +307,18 @@ export const ConnectorsView: React.FC = () => {
                      <span className="text-[11px] font-extrabold text-white">{conn.status}</span>
                   </div>
                   <span className="text-[11px] font-bold text-white/50 flex items-center gap-1">
-                    <Clock className="w-3 h-3" /> {isThisSyncing ? 'Syncing...' : 'Synced recently'}
+                    <Clock className="w-3 h-3" /> {isThisSyncing ? 'Syncing...' : conn.last_sync ? new Date(conn.last_sync).toLocaleString() : 'Not synced'}
                   </span>
                 </div>
                 
                 <div className="mt-5 pt-4 border-t border-white/10 flex justify-between items-center">
                   <span className="text-[10px] text-white/70 font-mono">
-                    Latency: <strong className="text-white">{conn.latency_ms}ms</strong>
+                    Latency: <strong className="text-white">{conn.latency_ms == null ? 'Not measured' : `${conn.latency_ms}ms`}</strong>
                   </span>
                   
+                  {conn.verification !== 'draft' && (
+                    <button type="button" onClick={() => verifyConnection(conn.id)} className="text-xs text-blue-300">Verify connection</button>
+                  )}
                   <span 
                     onClick={() => {
                       setDetailsModalData({
@@ -373,7 +327,7 @@ export const ConnectorsView: React.FC = () => {
                         type: conn.type,
                         status: conn.status,
                         latency: conn.latency_ms,
-                        timestamp: new Date().toISOString()
+                        timestamp: conn.checked_at || conn.verified_at || conn.last_sync || 'Not measured'
                       });
                     }}
                     className="text-xs font-bold text-blue-400 group-hover:underline cursor-pointer transition-colors"
@@ -413,42 +367,6 @@ export const ConnectorsView: React.FC = () => {
            </div>
         </div>
 
-        {/* Charts */}
-        <div className="bg-gradient-to-br from-[var(--color-surface-raised)] to-[var(--color-surface)] border border-white/10 rounded-[24px] p-8 shadow-[0_20px_50px_rgba(46,16,85,0.3)] text-white col-span-2 flex flex-col">
-          <div className="flex items-center justify-between mb-8">
-             <h3 className="text-base font-bold text-white">Integration Health</h3>
-             <button className="text-[11px] font-bold text-blue-400 bg-blue-500/20 text-blue-300 px-3 py-1.5 rounded-full transition-all">System Health: {Math.max(90, 98 - (events.length % 3))}%</button>
-          </div>
-          
-          <div className="flex-1 flex gap-8">
-            <div className="w-1/3 flex flex-col justify-center items-center relative">
-               <svg viewBox="0 0 36 36" className="w-32 h-32 transform -rotate-90">
-                  <circle cx="18" cy="18" r="15.915" fill="transparent" stroke="rgba(255,255,255,0.1)" strokeWidth="3"></circle>
-                  <circle cx="18" cy="18" r="15.915" fill="transparent" stroke="var(--color-semantic-positive)" strokeWidth="3" strokeDasharray={`${Math.max(90, 98 - (events.length % 3))} ${100 - Math.max(90, 98 - (events.length % 3))}`} className="transition-all duration-1000"></circle>
-               </svg>
-               <div className="absolute inset-0 flex flex-col items-center justify-center">
-                 <span className="text-2xl font-extrabold text-white">{Math.max(90, 98 - (events.length % 3))}%</span>
-               </div>
-            </div>
-            <div className="flex-1 flex flex-col">
-               <h4 className="text-[10px] text-white/70 uppercase tracking-widest font-extrabold mb-4">API Requests Chart</h4>
-               <div className="relative flex-1 overflow-hidden">
-                 <svg viewBox="0 0 400 120" className="w-full h-full preserve-aspect-ratio-none">
-                    <defs>
-                      <linearGradient id="apiGrad" x1="0" y1="0" x2="0" y2="1">
-                        <stop offset="0%" stopColor="var(--color-accent)" stopOpacity={0.2}/>
-                        <stop offset="100%" stopColor="var(--color-accent)" stopOpacity={0}/>
-                      </linearGradient>
-                    </defs>
-                    <g className="transition-transform duration-1000" style={{ transform: `translateY(${Math.sin(events.length) * 10}px)` }}>
-                      <path d="M0,80 C100,20 200,100 300,40 C350,10 380,60 400,20 L400,120 L0,120 Z" fill="url(#apiGrad)"/>
-                      <path d="M0,80 C100,20 200,100 300,40 C350,10 380,60 400,20" fill="none" stroke="var(--color-accent)" strokeWidth="3" strokeLinecap="round"/>
-                    </g>
-                 </svg>
-               </div>
-            </div>
-          </div>
-        </div>
       </div>
 
       {/* Add Integration Modal */}
@@ -474,6 +392,7 @@ export const ConnectorsView: React.FC = () => {
                 
                 <div className="space-y-3 mb-6">
                    {[
+                     { name: 'Practice Fusion', type: 'EHR System' },
                      { name: 'Standard FHIR R4 EHR', type: 'EHR System' },
                      { name: 'EHR system (other API)', type: 'EHR API' },
                      { name: 'CRM system', type: 'CRM' },
@@ -500,101 +419,25 @@ export const ConnectorsView: React.FC = () => {
                    ))}
                 </div>
               </>
-            ) : isSSOModalOpen ? (
-              /* Simulated Secure SSO Portal View */
-              <form onSubmit={handleSSOSubmit} className="space-y-5 animate-in slide-in-from-right-4">
-                <div className="bg-blue-500/10 border border-blue-500/30 rounded-[18px] p-4 flex items-center gap-3">
-                  <div className="w-10 h-10 bg-blue-500/20 rounded-full flex items-center justify-center shrink-0">
-                    <Key className="w-5 h-5 text-blue-400" />
-                  </div>
-                  <div>
-                    <h3 className="text-sm font-bold text-white">{selectedSystem} Secure Auth</h3>
-                    <p className="text-[10px] text-white/70 font-medium">Encrypted Data Portal • Sentinel Secure Link</p>
-                  </div>
-                </div>
-
-                <div className="space-y-4">
-                  <div>
-                    <label className="block text-[11px] font-extrabold text-white/50 uppercase tracking-wider mb-2">Practice ID / Email</label>
-                    <input 
-                      type="text" 
-                      placeholder="e.g. dr.patel@clinic.com"
-                      value={ssoUsername}
-                      onChange={(e) => setSsoUsername(e.target.value)}
-                      className="w-full bg-white/5 border border-white/10 rounded-[16px] py-3 px-4 text-sm font-bold text-white outline-none focus:border-[var(--color-accent)] focus:bg-white/10 transition-all"
-                      required 
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-[11px] font-extrabold text-white/50 uppercase tracking-wider mb-2">Password</label>
-                    <input 
-                      type="password" 
-                      placeholder="••••••••••••"
-                      value={ssoPassword}
-                      onChange={(e) => setSsoPassword(e.target.value)}
-                      className="w-full bg-white/5 border border-white/10 rounded-[16px] py-3 px-4 text-sm font-bold text-white outline-none focus:border-[var(--color-accent)] focus:bg-white/10 transition-all"
-                      required 
-                    />
-                  </div>
-                </div>
-
-                {connectError && (
-                  <div className="bg-rose-500/10 border border-rose-500/30 text-rose-600 rounded-[16px] p-3 text-xs font-bold flex items-center gap-2">
-                    <ShieldAlert className="w-4 h-4 text-rose-400 shrink-0" />
-                    <span>{connectError}</span>
-                  </div>
-                )}
-
-                <div className="pt-4 border-t border-white/10 flex gap-3">
-                  <button 
-                    type="button"
-                    onClick={() => setIsSSOModalOpen(false)}
-                    className="flex-1 bg-white/10 border border-white/10 text-white/70 font-bold py-3 rounded-[16px] text-xs hover:bg-white/20 hover:text-white transition-colors"
-                  >
-                    Cancel
-                  </button>
-                  <button 
-                    type="submit"
-                    disabled={isSubmitting}
-                    className="flex-1 bg-emerald-500 hover:bg-emerald-400 text-white font-bold py-3 rounded-[16px] text-xs flex items-center justify-center gap-2"
-                  >
-                    {isSubmitting ? (
-                      <span className="w-4 h-4 border-2 border-white/30 border-t-white rounded-full animate-spin"></span>
-                    ) : 'Sign In & Connect'}
-                  </button>
-                </div>
-              </form>
             ) : (
-              /* One-Click Secure OAuth Launcher View */
-              <div className="space-y-6 text-center py-4 animate-in fade-in">
-                <div className="w-16 h-16 bg-blue-500/10 border border-blue-500/30 rounded-full flex items-center justify-center mx-auto mb-2">
-                  <ShieldCheck className="w-8 h-8 text-blue-400" />
-                </div>
-                <div>
-                  <h3 className="text-lg font-extrabold text-white">Secure Single Sign-On</h3>
-                  <p className="text-xs text-white/70 max-w-[340px] mx-auto mt-1">
-                    Connect Sentinel to your {selectedSystem} clinical workspace securely using one-click credentials verification.
-                  </p>
-                </div>
-
-                <div className="pt-4 space-y-4">
-                  <button 
-                    onClick={() => setIsSSOModalOpen(true)}
-                    className="w-full bg-emerald-500 hover:bg-emerald-400 text-white font-bold py-3.5 rounded-[16px] text-xs flex items-center justify-center gap-2 premium-shadow transition-transform active:scale-95 cursor-pointer"
-                  >
-                    <Key className="w-4 h-4 text-white" /> Enter Credentials & Link {selectedSystem}
-                  </button>
-                  
-                  <div className="flex items-center justify-between pt-4 border-t border-white/10">
-                    <button 
-                      onClick={() => setSelectedSystem(null)}
-                      className="text-xs font-bold text-white/70 hover:text-white hover:underline"
-                    >
-                      Back to list
-                    </button>
-                  </div>
-                </div>
-              </div>
+              <form onSubmit={handleConnectSubmit} className="space-y-4">
+                <h3 className="text-xl font-bold">Register {selectedSystem}</h3>
+                <label className="block">Clinic
+                  <select required value={clinicId} onChange={e => setClinicId(e.target.value)} className="block w-full bg-[#120524] p-2">
+                    <option value="">Choose a clinic</option>
+                    {clinics.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}
+                  </select>
+                </label>
+                <label className="block">Provider endpoint
+                  <input type="url" required value={apiEndpoint} onChange={e => setApiEndpoint(e.target.value)} className="block w-full bg-[#120524] p-2" />
+                </label>
+                <label className="block">Client ID
+                  <input required value={clientId} onChange={e => setClientId(e.target.value)} className="block w-full bg-[#120524] p-2" />
+                </label>
+                {connectError && <p role="alert">{connectError}</p>}
+                <button type="submit" disabled={isSubmitting || !clinicId} className="rounded-xl bg-emerald-700 px-4 py-2">Register connection</button>
+                <button type="button" onClick={() => setSelectedSystem(null)} className="px-4">Back to list</button>
+              </form>
             )}
           </div>
         </div>
@@ -624,9 +467,7 @@ export const ConnectorsView: React.FC = () => {
   subsystemType: detailsModalData.type,
   currentStatus: detailsModalData.status,
   pingLatencyMs: detailsModalData.latency,
-  securityEnforcement: "Compliant TLS 1.3",
-  environment: "Production Gateway Router",
-  payloadRoute: `routing_key_${detailsModalData.id}`
+  observedAt: detailsModalData.timestamp
 }, null, 2)}
                </pre>
             </div>
