@@ -107,7 +107,28 @@ export default function Dashboard() {
   
   // Dynamic Settings States synced globally
   const [practiceName, setPracticeName] = useState('Sentinel');
-  const [activePlan, setActivePlan] = useState('professional');
+  const [activePlan, setActivePlan] = useState('');
+  const [finance, setFinance] = useState({report_view: false, report_export: false,
+    billing_view: false, billing_manage: false, select_tenant: false});
+  const [financeOrg, setFinanceOrg] = useState('');
+  const [financeOrgs, setFinanceOrgs] = useState<{id: string; name: string}[]>([]);
+  const financeReady = !finance.select_tenant || !!financeOrg;
+  useEffect(() => {
+    if (!authStorage().getItem('token')) return;
+    let active = true;
+    fetchWithAuth('/api/v1/billing/access').then(r => r.json()).then(async grants => {
+      if (!active) return;
+      setFinance(grants);
+      if (grants.select_tenant) {
+        const rows = await (await fetchWithAuth('/api/v1/organizations')).json();
+        if (active) setFinanceOrgs(rows);
+      } else if (grants.billing_view) {
+        const sub = await (await fetchWithAuth('/api/v1/billing/subscription')).json();
+        if (active) setActivePlan(sub.plan_id || '');
+      }
+    }).catch(() => {});
+    return () => { active = false; };
+  }, []);
   const [activeModelName, setActiveModelName] = useState('GPT-4o');
   
   // Interactive Chat States
@@ -335,6 +356,7 @@ export default function Dashboard() {
     }
     
     setIsLoggedIn(true);
+    if (new URLSearchParams(window.location.search).get('view') === 'finance') setActiveTab('revenue-reports');
     
     // Map backend roles to frontend internal roles
     const normalizeRole = (r: string) => {
@@ -361,7 +383,6 @@ export default function Dashboard() {
       .then(res => res.json())
       .then(data => {
         if (data.practice_name) setPracticeName(data.practice_name);
-        if (data.active_plan) setActivePlan(data.active_plan);
         if (data.ai_model === 'claude') {
           setActiveModelName('Claude 3.5 Sonnet');
         } else {
@@ -467,7 +488,7 @@ export default function Dashboard() {
               </div>
             </div>
 
-            {['org_admin', 'clinic_admin', 'practice_manager'].includes(userRole) && (
+            {finance.report_view && (
               <div>
                 <p className="text-[9px] font-black text-white/60 uppercase tracking-[0.2em] mb-3 px-4">Revenue</p>
                 <div className="space-y-1">
@@ -502,7 +523,7 @@ export default function Dashboard() {
                   {['super_admin', 'org_admin'].includes(userRole) && (
                     <SidebarItem icon={Building2} label="Clinics & Facilities" active={activeTab === 'settings-clinics'} onClick={() => { setActiveTab('settings-clinics'); setIsMobileMenuOpen(false); }} />
                   )}
-                  <SidebarItem icon={CreditCard} label="Billing & Plans" active={activeTab === 'settings-billing'} onClick={() => { setActiveTab('settings-billing'); setIsMobileMenuOpen(false); }} />
+                  {finance.billing_view && <SidebarItem icon={CreditCard} label="Billing & Plans" active={activeTab === 'settings-billing'} onClick={() => { setActiveTab('settings-billing'); setIsMobileMenuOpen(false); }} />}
                   <SidebarItem icon={Bell} label="Notifications" active={isNotifOpen} onClick={() => { loadInbox(); setIsNotifOpen(true); setIsProfileOpen(false); setIsMsgOpen(false); setIsMobileMenuOpen(false); }} />
                   <SidebarItem icon={Shield} label="Security & Compliance" active={activeTab === 'settings-security'} onClick={() => { setActiveTab('settings-security'); setIsMobileMenuOpen(false); }} />
                   {['super_admin'].includes(userRole) && (
@@ -691,8 +712,8 @@ export default function Dashboard() {
                       {userRole === 'staff' && 'Staff User'}
                     </p>
                     <p className="text-[11px] text-white/70 font-medium">
-                      {userRole === 'org_admin' && `Global Admin • ${activePlan.toUpperCase()}`}
-                      {userRole === 'clinic_admin' && `Clinic Admin • ${activePlan.toUpperCase()}`}
+                      {userRole === 'org_admin' && `Org Admin${activePlan ? ' • ' + activePlan.toUpperCase() : ''}`}
+                      {userRole === 'clinic_admin' && 'Clinic Admin'}
                       {userRole === 'ops_manager' && 'Operations'}
                       {userRole === 'practice_manager' && 'Practice Ops'}
                       {userRole === 'staff' && 'General Staff'}
@@ -741,6 +762,14 @@ export default function Dashboard() {
 
           <div className="flex-1 overflow-auto px-8 pb-8 pt-2 relative z-10 custom-scrollbar">
 
+            {finance.select_tenant && ['dashboard', 'revenue-reports', 'settings-billing'].includes(activeTab) && (
+              <label className="flex items-center gap-3 text-sm">Financial organization
+                <select value={financeOrg} onChange={e => { setFinanceOrg(e.target.value); setActivePlan(''); }}>
+                  <option value="">Select organization</option>
+                  {financeOrgs.map(org => <option key={org.id} value={org.id}>{org.name}</option>)}
+                </select>
+              </label>
+            )}
             {activeTab === 'dashboard' && (
               <div className="max-w-[1600px] mx-auto space-y-6 animate-in fade-in duration-500">
                 {/* Hero */}
@@ -866,7 +895,7 @@ export default function Dashboard() {
                 {/* Main Middle Row */}
                 <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
                   <SignalFeed setActiveTab={setActiveTab} onSignalSelect={(id) => { setReturnTab('dashboard'); setActiveSignalId(id); setActiveTab('signals-detail'); }} />
-                  <RevenueImpact setActiveTab={setActiveTab} />
+                  {finance.report_view && financeReady && <RevenueImpact key={financeOrg} financeOrg={financeOrg} setActiveTab={setActiveTab} />}
                 </div>
 
                 {/* Bottom Row */}
@@ -1120,13 +1149,14 @@ export default function Dashboard() {
             {activeTab === 'patient-flow' && <PatientFlowView />}
             {activeTab === 'schedule' && <ScheduleOptimizerView />}
             {activeTab === 'clinical-logs' && <ClinicalLogsView />}
-            {activeTab === 'revenue-reports' && (['practice_manager', 'staff'].includes(userRole) ? <AccessDeniedView onReturn={() => setActiveTab('dashboard')} /> : <RevenueReportsView />)}
+            {activeTab === 'revenue-reports' && (!finance.report_view ? <AccessDeniedView onReturn={() => setActiveTab('dashboard')} /> : financeReady && <RevenueReportsView key={financeOrg} financeOrg={financeOrg} canExport={finance.report_export} />)}
             {activeTab === 'team-messaging' && <TeamMessagingView currentUser={currentUser} activeContact={activeContact} onContactSelect={setActiveContact} />}
             {activeTab === 'audit-logs' && (['practice_manager', 'staff', 'ops_manager'].includes(userRole) ? <AccessDeniedView onReturn={() => setActiveTab('dashboard')} /> : <AuditLogsView />)}
             {(activeTab === 'settings' || activeTab.startsWith('settings-')) && (
-              (['practice_manager', 'staff', 'ops_manager'].includes(userRole) && ['settings-integrations', 'settings-clinics', 'settings-billing', 'settings-security', 'settings-team', 'settings-general'].includes(activeTab)) 
+              (activeTab === 'settings-billing' && !finance.billing_view) || (['practice_manager', 'staff', 'ops_manager'].includes(userRole) && ['settings-integrations', 'settings-clinics', 'settings-billing', 'settings-security', 'settings-team', 'settings-general'].includes(activeTab))
                 ? <AccessDeniedView onReturn={() => setActiveTab('dashboard')} /> 
-                : <SettingsView
+                : (activeTab !== 'settings-billing' || financeReady) && <SettingsView
+                    key={financeOrg} financeOrg={financeOrg} billingView={finance.billing_view && financeReady} billingManage={finance.billing_manage} onBillingPlan={setActivePlan}
                     activeMenuProp={activeTab === 'settings' || activeTab === 'settings-general' ? 'general' : activeTab === 'settings-ai' ? 'ai' : activeTab === 'settings-team' ? 'team' : activeTab === 'settings-notifications' ? 'notifications' : activeTab === 'settings-integrations' ? 'integrations' : activeTab === 'settings-billing' ? 'billing' : activeTab === 'settings-security' ? 'security' : activeTab === 'settings-clinics' ? 'settings-clinics' : 'general'}
                     onTabChange={(tabKey) => setActiveTab(tabKey)}
                     onSaveSettings={(data) => {

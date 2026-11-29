@@ -1,10 +1,11 @@
-from fastapi import APIRouter, Depends, Query, Response
+from fastapi import APIRouter, Depends, Query, Request, Response
 from typing import Optional
 from datetime import datetime, timezone
 from sqlalchemy.orm import Session
 
 from app.db.database import get_db
-from app.api.deps import get_current_user
+from app.api.finance_access import report_reader, report_writer, report_clinic, report_clinics, refuse
+from app.models.financial_reporting import ReportSnapshotModel
 from app.models.user import User
 from app.services.financial_reporting_service import financial_reporting_service
 
@@ -19,28 +20,25 @@ def _default_dates():
 
 @router.get("/daily-receipts")
 def get_daily_receipts(
+    request: Request,
+    clinic_id: Optional[str] = None,
+    org_id: Optional[str] = None,
     days: int = Query(7, ge=1, le=31),
     currency: Optional[str] = Query(None),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(report_reader),
     db: Session = Depends(get_db),
 ):
-    """Payments received per day for the user's clinic over the last `days` days (today included).
-
-    Feeds the dashboard revenue trend. Only the caller's own clinic is used; System
-    Administrators without a clinic get every clinic.
-    """
+    """Dashboard receipts for the selected clinic or authorized organization."""
     from datetime import timedelta
-    from fastapi import HTTPException
     from sqlalchemy import func
     from app.models.financial_reporting import FinancialPaymentReceiptModel
-    from app.models.user import UserRole
     from app.core.config import get_deployment_currency
 
     eff_currency = currency or get_deployment_currency()
 
-    clinic_id = getattr(current_user, "clinic_id", None)
-    if not clinic_id and current_user.role != UserRole.SYSTEM_ADMINISTRATOR.value:
-        raise HTTPException(status_code=403, detail="Missing required clinic scope")
+    ids = report_clinics(request, db, current_user, org_id, clinic_id)
+    if len(ids) == 1:
+        clinic_id = ids[0]
 
     today = datetime.now(timezone.utc).date()
     first_day = today - timedelta(days=days - 1)
@@ -50,8 +48,7 @@ def get_daily_receipts(
         FinancialPaymentReceiptModel.received_date >= datetime.combine(first_day, datetime.min.time()),
         FinancialPaymentReceiptModel.received_date < datetime.combine(today + timedelta(days=1), datetime.min.time()),
     )
-    if clinic_id:
-        q = q.filter(FinancialPaymentReceiptModel.clinic_id == clinic_id)
+    q = q.filter(FinancialPaymentReceiptModel.clinic_id.in_(ids))
     totals = {str(day): float(amount or 0.0) for day, amount in q.group_by(day_col).all()}
     series = []
     for offset in range(days):
@@ -62,14 +59,12 @@ def get_daily_receipts(
 
 @router.get("/summary")
 def get_owner_summary(
-    clinic_id: Optional[str] = Query(None),
+    target_clinic: str = Depends(report_clinic),
     start_date: Optional[datetime] = Query(None),
     end_date: Optional[datetime] = Query(None),
     currency: Optional[str] = Query(None),
-    current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    target_clinic = clinic_id or getattr(current_user, "clinic_id", None) or "DXB-CLINIC-01"
     s_date, e_date = start_date, end_date
     if not s_date or not e_date:
         def_s, def_e = _default_dates()
@@ -90,14 +85,12 @@ def get_owner_summary(
 
 @router.get("/payer-summary")
 def get_payer_summary(
-    clinic_id: Optional[str] = Query(None),
+    target_clinic: str = Depends(report_clinic),
     start_date: Optional[datetime] = Query(None),
     end_date: Optional[datetime] = Query(None),
     currency: Optional[str] = Query(None),
-    current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    target_clinic = clinic_id or getattr(current_user, "clinic_id", None) or "DXB-CLINIC-01"
     s_date, e_date = start_date, end_date
     if not s_date or not e_date:
         def_s, def_e = _default_dates()
@@ -115,14 +108,12 @@ def get_payer_summary(
 
 @router.get("/claim-register")
 def get_claim_register(
-    clinic_id: Optional[str] = Query(None),
+    target_clinic: str = Depends(report_clinic),
     start_date: Optional[datetime] = Query(None),
     end_date: Optional[datetime] = Query(None),
     currency: Optional[str] = Query(None),
-    current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    target_clinic = clinic_id or getattr(current_user, "clinic_id", None) or "DXB-CLINIC-01"
     s_date, e_date = start_date, end_date
     if not s_date or not e_date:
         def_s, def_e = _default_dates()
@@ -140,14 +131,12 @@ def get_claim_register(
 
 @router.get("/unpaid-lines")
 def get_unpaid_lines(
-    clinic_id: Optional[str] = Query(None),
+    target_clinic: str = Depends(report_clinic),
     start_date: Optional[datetime] = Query(None),
     end_date: Optional[datetime] = Query(None),
     currency: Optional[str] = Query(None),
-    current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    target_clinic = clinic_id or getattr(current_user, "clinic_id", None) or "DXB-CLINIC-01"
     s_date, e_date = start_date, end_date
     if not s_date or not e_date:
         def_s, def_e = _default_dates()
@@ -165,14 +154,12 @@ def get_unpaid_lines(
 
 @router.get("/denials")
 def get_denials(
-    clinic_id: Optional[str] = Query(None),
+    target_clinic: str = Depends(report_clinic),
     start_date: Optional[datetime] = Query(None),
     end_date: Optional[datetime] = Query(None),
     currency: Optional[str] = Query(None),
-    current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    target_clinic = clinic_id or getattr(current_user, "clinic_id", None) or "DXB-CLINIC-01"
     s_date, e_date = start_date, end_date
     if not s_date or not e_date:
         def_s, def_e = _default_dates()
@@ -190,14 +177,12 @@ def get_denials(
 
 @router.get("/reconciliation")
 def get_reconciliation(
-    clinic_id: Optional[str] = Query(None),
+    target_clinic: str = Depends(report_clinic),
     start_date: Optional[datetime] = Query(None),
     end_date: Optional[datetime] = Query(None),
     currency: Optional[str] = Query(None),
-    current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    target_clinic = clinic_id or getattr(current_user, "clinic_id", None) or "DXB-CLINIC-01"
     s_date, e_date = start_date, end_date
     if not s_date or not e_date:
         def_s, def_e = _default_dates()
@@ -215,11 +200,9 @@ def get_reconciliation(
 
 @router.get("/ageing")
 def get_ageing(
-    clinic_id: Optional[str] = Query(None),
-    current_user: User = Depends(get_current_user),
+    target_clinic: str = Depends(report_clinic),
     db: Session = Depends(get_db),
 ):
-    target_clinic = clinic_id or getattr(current_user, "clinic_id", None) or "DXB-CLINIC-01"
     return financial_reporting_service.generate_ageing_report(
         clinic_id=target_clinic,
         db=db,
@@ -228,27 +211,23 @@ def get_ageing(
 
 @router.get("/completeness")
 def get_completeness(
-    clinic_id: Optional[str] = Query(None),
-    current_user: User = Depends(get_current_user),
+    target_clinic: str = Depends(report_clinic),
     db: Session = Depends(get_db),
 ):
-    target_clinic = clinic_id or getattr(current_user, "clinic_id", None) or "DXB-CLINIC-01"
     return financial_reporting_service.generate_completeness_exceptions(
         clinic_id=target_clinic,
         db=db,
     )
 
 
-@router.post("/snapshot")
+@router.post("/snapshot", dependencies=[Depends(report_writer)])
 def create_report_snapshot(
     report_code: str = Query(..., pattern="^FR0[1-8]$"),
-    clinic_id: Optional[str] = Query(None),
+    target_clinic: str = Depends(report_clinic),
     start_date: Optional[datetime] = Query(None),
     end_date: Optional[datetime] = Query(None),
-    current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    target_clinic = clinic_id or getattr(current_user, "clinic_id", None) or "DXB-CLINIC-01"
     s_date, e_date = start_date, end_date
     if not s_date or not e_date:
         def_s, def_e = _default_dates()
@@ -274,10 +253,16 @@ def create_report_snapshot(
 @router.get("/export/{snapshot_id}/csv")
 def download_snapshot_csv(
     snapshot_id: str,
-    current_user: User = Depends(get_current_user),
+    request: Request,
+    current_user: User = Depends(report_writer),
     db: Session = Depends(get_db),
 ):
-    csv_data = financial_reporting_service.export_csv(snapshot_id=snapshot_id, db=db)
+    ids = report_clinics(request, db, current_user)
+    snapshot = db.query(ReportSnapshotModel).filter(ReportSnapshotModel.snapshot_id == snapshot_id,
+                                                    ReportSnapshotModel.clinic_id.in_(ids)).first()
+    if snapshot is None:
+        refuse(request, db, current_user, 404, "report_snapshot", snapshot_id)
+    csv_data = financial_reporting_service.export_csv(snapshot)
     return Response(
         content=csv_data,
         media_type="text/csv",

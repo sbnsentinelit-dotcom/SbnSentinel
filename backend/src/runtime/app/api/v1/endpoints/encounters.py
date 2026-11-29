@@ -1,12 +1,13 @@
 import math
 from datetime import datetime
 from typing import List, Optional
-from fastapi import APIRouter, HTTPException, Depends, status, Query, Response
+from fastapi import APIRouter, HTTPException, Depends, status, Query, Response, Request
 from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 from sqlalchemy import or_, func
 from app.db.database import get_db
 from app.api.deps import get_scoped_user, RoleChecker
+from app.api.finance_access import report_clinics, report_reader, report_writer
 from app.models.user import User, UserRole
 from app.models.encounter import EncounterModel
 from app.schemas.encounter import EncounterCreate, EncounterUpdate, EncounterResponse
@@ -229,33 +230,41 @@ def _period_bounds(period: Optional[str]):
 
 @router.get("/revenue-overview")
 def get_revenue_overview(
+    request: Request,
+    org_id: Optional[str] = None,
     period: Optional[str] = Query("week", description="today | week | month"),
     clinic_id: Optional[str] = Query(None),
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_scoped_user)
+    current_user: User = Depends(report_reader)
 ):
     """Revenue Intelligence cards, trends, daily chart and claim-status ring for one period, all
     calculated from the encounters the caller may see."""
     from app.services import revenue_overview as rev
+    ids = report_clinics(request, db, current_user, org_id, clinic_id)
+    query = legacy_encounter_query(db).filter(EncounterModel.clinic_id.in_(ids))
     key, _start, _end = _period_bounds(period)
-    return rev.revenue_overview(scoped_encounter_query(db, current_user, clinic_id), key,
+    return rev.revenue_overview(query, key,
                                 rev.clinic_today(), get_deployment_currency())
 
 
 @router.get("/export")
 def export_encounters(
+    request: Request,
+    org_id: Optional[str] = None,
     period: Optional[str] = Query("week", description="today | week | month"),
     billing_status: Optional[str] = Query("all", description="all | paid | pending | denied | an exact status"),
     clinic_id: Optional[str] = Query(None),
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_scoped_user)
+    current_user: User = Depends(report_writer)
 ):
     """CSV of every billing record in the period that matches the status filter (not just one page)."""
     import csv
     import io
     from app.services import revenue_overview as rev
+    ids = report_clinics(request, db, current_user, org_id, clinic_id)
+    query = legacy_encounter_query(db).filter(EncounterModel.clinic_id.in_(ids))
     key, start, end = _period_bounds(period)
-    query = rev.status_filter(rev.in_dates(scoped_encounter_query(db, current_user, clinic_id), start, end),
+    query = rev.status_filter(rev.in_dates(query, start, end),
                               billing_status)
     currency = get_deployment_currency()
 
@@ -291,6 +300,7 @@ def get_all_encounters(
     status: Optional[str] = Query(None),
     billing_status: Optional[str] = Query(None),
     clinic_id: Optional[str] = Query(None),
+    org_id: Optional[str] = None,
     period: Optional[str] = Query(None, description="today | week | month (Revenue Intelligence table)"),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_scoped_user)
@@ -300,6 +310,9 @@ def get_all_encounters(
     """
     def selected_query():
         query = scoped_encounter_query(db, current_user, clinic_id)
+        if org_id:
+            from app.core.access import visible_clinic_ids
+            query = query.filter(EncounterModel.clinic_id.in_(visible_clinic_ids(db, current_user, org_id)))
         if period:
             from app.services.revenue_overview import in_dates
             _key, start, end = _period_bounds(period)

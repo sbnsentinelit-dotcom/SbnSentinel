@@ -1,3 +1,4 @@
+import Link from 'next/link';
 import { fetchWithAuth } from '@/utils/fetchWithAuth';
 import React, { useState, useEffect } from 'react';
 import {
@@ -260,6 +261,9 @@ export const SuperAdminPanel: React.FC<SuperAdminProps> = ({ onLogout, user }) =
         </div>
 
         <div className="p-4 border-t border-white/10">
+          <Link href="/dashboard?view=finance" className="block px-4 py-3 text-sm font-bold">
+            Financial reports &amp; billing
+          </Link>
           <button onClick={onLogout} className="w-full flex items-center gap-3 px-4 py-3 rounded-2xl text-sm font-bold text-rose-500 hover:bg-rose-500/10 transition-colors">
             <LogOut className="w-4 h-4" /> Sign Out
           </button>

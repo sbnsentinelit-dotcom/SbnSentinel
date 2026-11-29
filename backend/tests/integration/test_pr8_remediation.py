@@ -192,7 +192,6 @@ def _totals(h, clinic_id=None):
 
 
 def test_a1_every_encounter_view_uses_one_scope(two_orgs, platform):
-    initial = _totals(platform)
     a, b = two_orgs["A"], two_orgs["B"]
     _add_encounters({a["clinics"][0]: [100.0, 50.0], a["clinics"][1]: [25.0],
                      b["clinics"][0]: [999.0, 999.0, 999.0], b["clinics"][1]: [1.0]})
@@ -203,19 +202,28 @@ def test_a1_every_encounter_view_uses_one_scope(two_orgs, platform):
     # a clinic of another organization is not found, in every view
     for path in ("encounters", "encounters/revenue-overview", "encounters/export", "encounters/summary-stats"):
         assert client.get(f"{API}/{path}", headers=a["h"], params={"clinic_id": b["clinics"][0]}).status_code == 404
-    after = _totals(platform)
-    assert {key: after[key] - initial[key] for key in after} == {
-        "list": 7, "revenue_claims": 7, "revenue_charges": 3173.0, "export": 7, "summary": 7}
+    # MS-002 restricts financial reads to an explicitly selected tenant and exports to tenant admins.
+    assert client.get(f"{API}/encounters/revenue-overview", headers=platform).status_code == 400
+    selected = client.get(f"{API}/encounters/revenue-overview", headers=platform, params={"org_id": a["org"]})
+    assert selected.json()["total_claims"] == 3
+    assert client.get(f"{API}/encounters/export", headers=platform, params={"org_id": a["org"]}).status_code == 403
+    assert client.get(f"{API}/encounters/summary-stats", headers=platform).json()["total_encounters"] >= 7
     assert _totals(b["h"]) == {"list": 4, "revenue_claims": 4, "revenue_charges": 2998.0, "export": 4, "summary": 4}
     for role in (UserRole.CLINIC_ADMINISTRATOR, UserRole.STAFF_USER, UserRole.OPERATIONS_MANAGER,
                  UserRole.PRACTICE_MANAGER, UserRole.READ_ONLY_AUDITOR):
         email = f"pr8role-{_tag()}@sentinel-test.com"
         _db_user(email, role.value, org_id=a["org"], clinic_id=a["clinics"][0])
         headers = _h(email)
-        if role == UserRole.READ_ONLY_AUDITOR:
-            assert _totals(headers) == whole
-        else:
+        if role == UserRole.CLINIC_ADMINISTRATOR:
             assert _totals(headers) == {"list": 2, "revenue_claims": 2, "revenue_charges": 150.0, "export": 2, "summary": 2}
+        else:
+            for path in ("encounters/revenue-overview", "encounters/export"):
+                assert client.get(f"{API}/{path}", headers=headers).status_code == 403
+            expected = 3 if role == UserRole.READ_ONLY_AUDITOR else 2
+            assert client.get(f"{API}/encounters/summary-stats", headers=headers).json()["total_encounters"] == expected
+            rows = client.get(f"{API}/encounters", headers=headers, params={"page": 1})
+            assert int(rows.headers["X-Total-Count"]) == expected
+        if role != UserRole.READ_ONLY_AUDITOR:
             assert client.get(f"{API}/encounters/summary-stats", headers=headers,
                               params={"clinic_id": a["clinics"][1]}).status_code == 404
     empty = client.post(f"{API}/organizations", headers=platform, json={"name": "Empty " + _tag()}).json()["id"]

@@ -42,5 +42,5 @@ class SettingsModel(Base):
     reminder_interval = Column(String, default="24h")
 
     # Billing
-    active_plan = Column(String, default="professional")
-    payment_card = Column(String, default="Visa ending in 4242")
+    active_plan = Column(String)
+    payment_card = Column(String)

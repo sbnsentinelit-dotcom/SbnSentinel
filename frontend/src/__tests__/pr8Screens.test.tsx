@@ -344,3 +344,30 @@ describe('PR #8 re-audit A2: the screen follows the server idle rule', () => {
   });
 });
 
+
+
+test('MS-002 billing uses the saved rows and distinguishes empty history from a failed load', async () => {
+  let mode: 'paid' | 'empty' | 'error' = 'paid';
+  install(url => {
+    if (url.includes('/billing/subscription')) return json({plans: [], plan_id: null, payment_card: null});
+    if (url.includes('/billing/invoices')) {
+      if (mode === 'error') return json({detail: 'Unavailable'}, 503);
+      return json(mode === 'paid' ? [{id: 'test-invoice', amount: 17.5, currency: 'USD', date: 'Nov 28, 2026', status: 'Pending'}] : []);
+    }
+    return json({});
+  });
+  const view = render(<SettingsView activeMenuProp="billing" billingView billingManage />);
+  expect(await screen.findByText('test-invoice')).toBeTruthy();
+  expect(screen.getByText('Pending')).toBeTruthy();
+  expect(screen.queryByText('Paid')).toBeNull();
+  mode = 'empty';
+  view.rerender(<SettingsView activeMenuProp="general" billingView billingManage />);
+  view.rerender(<SettingsView activeMenuProp="billing" billingView billingManage />);
+  expect(await screen.findByText('No invoices yet.')).toBeTruthy();
+  expect(screen.queryByText('test-invoice')).toBeNull();
+  mode = 'error';
+  view.rerender(<SettingsView activeMenuProp="general" billingView billingManage />);
+  view.rerender(<SettingsView activeMenuProp="billing" billingView billingManage />);
+  expect(await screen.findByText('Billing information could not be loaded.')).toBeTruthy();
+  expect(screen.queryByText('No invoices yet.')).toBeNull();
+});

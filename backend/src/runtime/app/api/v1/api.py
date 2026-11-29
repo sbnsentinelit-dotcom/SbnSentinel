@@ -89,6 +89,7 @@ api_router.include_router(super_admin.router,
                           dependencies=[Depends(RoleChecker([UserRole.SYSTEM_ADMINISTRATOR.value]))])
 api_router.include_router(pasme.router, prefix="/pasme", tags=["009_PASME"])
 
+api_router.include_router(billing.provider_router, prefix="/billing", tags=["007_Billing"])
 api_router.include_router(
     billing.router,
     prefix="/billing",

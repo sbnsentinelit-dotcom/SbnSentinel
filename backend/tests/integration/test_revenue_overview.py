@@ -41,7 +41,11 @@ def _enc(clinic, day, status, amount, n=[0]):
 def clinic():
     clinic_id = f"REV-{uuid.uuid4().hex[:8]}"
     from app.models.clinic import ClinicModel
+    from app.models.organization import OrganizationModel
     with SessionLocal() as owner_db:
+        if not owner_db.get(OrganizationModel, "ORG-REV"):
+            owner_db.add(OrganizationModel(id="ORG-REV", name="Revenue fixture"))
+            owner_db.flush()
         owner_db.add(ClinicModel(id=clinic_id, name="Fixture clinic", org_id="ORG-REV"))
         owner_db.commit()
     yield clinic_id

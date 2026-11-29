@@ -1,11 +1,12 @@
 from datetime import datetime, timedelta
 from typing import List, Dict, Any, Optional
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 from app.db.database import get_db
 from app.models.settings import SettingsModel
 from app.models.user import User, UserRole, ROLE_LABELS, canonical_role
+from app.api.finance_access import refuse
 from app.api.deps import get_current_user, RoleChecker
 from app.schemas.settings import SettingsUpdate, SettingsResponse
 from app.core.email import send_email
@@ -19,7 +20,7 @@ from app.services import session_service
 router = APIRouter()
 
 SETTINGS_READ_ROLES = OPERATIONS_ROLES + [UserRole.READ_ONLY_AUDITOR.value]
-_SETTING_FIELDS = tuple(SettingsUpdate.model_fields.keys())
+_SETTING_FIELDS = tuple(k for k in SettingsUpdate.model_fields if k not in {"payment_card", "active_plan"})
 
 
 # ---------------------------------------------------------------------------------------------------
@@ -91,19 +92,18 @@ def get_settings(org_id: Optional[str] = None, clinic_id: Optional[str] = None, 
 
 
 @router.post("", response_model=SettingsResponse, dependencies=[Depends(RoleChecker(SETTINGS_WRITERS))])
-def update_settings(payload: SettingsUpdate, org_id: Optional[str] = None, clinic_id: Optional[str] = None,
+def update_settings(payload: SettingsUpdate, request: Request, org_id: Optional[str] = None, clinic_id: Optional[str] = None,
                     db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
     """Update the configuration of the caller's organization or clinic; the change is audited."""
+    if {"active_plan", "payment_card"} & payload.model_fields_set:
+        refuse(request, db, current_user, target_type="billing_settings")
     owner_org, owner_clinic = _owner(db, current_user, org_id, clinic_id)
     row = _row(db, owner_org, owner_clinic, create=True)
     update_data = payload.model_dump(exclude_unset=True)
     before = {k: getattr(row, k) for k in update_data}
     for key, value in update_data.items():
         setattr(row, key, value)
-    diff = changed_fields(before, {k: getattr(row, k) for k in update_data},
-                          [k for k in update_data if k != "payment_card"])
-    if "payment_card" in update_data and before.get("payment_card") != row.payment_card:
-        diff = "; ".join(x for x in (diff, "payment_card changed") if x)
+    diff = changed_fields(before, {k: getattr(row, k) for k in update_data}, update_data)
     if diff:
         record(db, current_user, "SETTINGS_UPDATED", "Configuration", org_id=owner_org, clinic_id=owner_clinic,
                target_type="clinic_settings" if owner_clinic else "organization_settings", target_id=row.id, detail=diff)

@@ -823,41 +823,30 @@ class FinancialReportingService:
     # ─────────────────────────────────────────────────────────────────────────
     # Export Generator: CSV, XLSX, PDF representation with Formula Neutralization
     # ─────────────────────────────────────────────────────────────────────────
-    def export_csv(self, snapshot_id: str, db: Optional[Session] = None) -> str:
-        session = db or SessionLocal()
-        try:
-            snapshot = session.query(ReportSnapshotModel).filter(
-                ReportSnapshotModel.snapshot_id == snapshot_id
-            ).first()
-            if not snapshot:
-                raise ValueError(f"Snapshot '{snapshot_id}' not found")
+    def export_csv(self, snapshot: ReportSnapshotModel) -> str:
+        payload = json.loads(snapshot.payload_json)
+        output = io.StringIO()
+        writer = csv.writer(output, quoting=csv.QUOTE_MINIMAL)
 
-            payload = json.loads(snapshot.payload_json)
-            output = io.StringIO()
-            writer = csv.writer(output, quoting=csv.QUOTE_MINIMAL)
+        # Metadata Header
+        writer.writerow(["Report Code", neutralize_formula(payload.get("report_code"))])
+        writer.writerow(["Report Name", neutralize_formula(payload.get("report_name"))])
+        writer.writerow(["Clinic ID", neutralize_formula(payload.get("clinic_id"))])
+        writer.writerow(["Revision", snapshot.revision])
+        writer.writerow([])
 
-            # Metadata Header
-            writer.writerow(["Report Code", neutralize_formula(payload.get("report_code"))])
-            writer.writerow(["Report Name", neutralize_formula(payload.get("report_name"))])
-            writer.writerow(["Clinic ID", neutralize_formula(payload.get("clinic_id"))])
-            writer.writerow(["Revision", snapshot.revision])
-            writer.writerow([])
+        # Metrics or Rows
+        if "metrics" in payload:
+            writer.writerow(["Metric", "Value"])
+            for k, v in payload["metrics"].items():
+                writer.writerow([neutralize_formula(k), neutralize_formula(v)])
+        elif "rows" in payload and payload["rows"]:
+            headers = list(payload["rows"][0].keys())
+            writer.writerow([neutralize_formula(h) for h in headers])
+            for r in payload["rows"]:
+                writer.writerow([neutralize_formula(r.get(h)) for h in headers])
 
-            # Metrics or Rows
-            if "metrics" in payload:
-                writer.writerow(["Metric", "Value"])
-                for k, v in payload["metrics"].items():
-                    writer.writerow([neutralize_formula(k), neutralize_formula(v)])
-            elif "rows" in payload and payload["rows"]:
-                headers = list(payload["rows"][0].keys())
-                writer.writerow([neutralize_formula(h) for h in headers])
-                for r in payload["rows"]:
-                    writer.writerow([neutralize_formula(r.get(h)) for h in headers])
-
-            return output.getvalue()
-        finally:
-            if not db:
-                session.close()
+        return output.getvalue()
 
 
 financial_reporting_service = FinancialReportingService()
