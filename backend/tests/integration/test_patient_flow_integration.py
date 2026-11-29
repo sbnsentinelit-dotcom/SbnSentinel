@@ -353,4 +353,6 @@ def test_generated_day_is_consistent_with_the_waiting_room_rule(clinic):
     assert review["seen"] + review["waiting"] + review["left"] == len(states)
     for row in review["rows"]:
         if row["status"] == "waiting":
-            assert row["handoff"] in ("Sent, acceptance pending", "Unconfirmed")
+            # A waiting patient can have a handoff that is sent, accepted by the consultation team (the
+            # patient has not moved yet) or unconfirmed; which one depends on the time the day is read.
+            assert row["handoff"] in ("Sent, acceptance pending", "Accepted", "Unconfirmed")
