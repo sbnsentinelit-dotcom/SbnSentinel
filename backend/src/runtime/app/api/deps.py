@@ -3,8 +3,7 @@ from typing import List
 from app.core.config import settings
 from app.db.database import get_db
 from app.models.user import User, UserRole, canonical_role
-from app.services.data_audit_engine import data_audit_engine
-from fastapi import Depends, HTTPException, status
+from fastapi import Depends, HTTPException
 from fastapi.security import OAuth2PasswordBearer
 from sqlalchemy.orm import Session
 
@@ -37,19 +36,7 @@ class RoleChecker:
 
     def __call__(self, current_user: User = Depends(get_current_user), db: Session = Depends(get_db)) -> User:
         if canonical_role(current_user.role) not in self.allowed_roles:
-            # SIAME & SES-008 Audit hook: Log permission denial. The request's own session is used, so it
-            # is closed with the request (a session opened here with next(get_db()) was never closed).
-            data_audit_engine._log_internal(
-                db,
-                user_system=current_user.email,
-                action="PERMISSION_DENIED",
-                module="Authorization",
-                correlation_id=None
-            )
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail=f"Access denied. Required roles: {', '.join(self.allowed_roles)}"
-            )
+            raise HTTPException(status_code=403, detail="Access denied")
         return current_user
 
 

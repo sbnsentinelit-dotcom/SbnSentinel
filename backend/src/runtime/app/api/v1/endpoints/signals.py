@@ -1,5 +1,6 @@
 from typing import Optional
 from datetime import datetime, timedelta, timezone
+from app.api.permissions import PermissionRouter
 from app.models.user import UserRole
 from app.api.deps import RoleChecker
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect, Depends, HTTPException
@@ -14,7 +15,7 @@ from app.models.governance_storage import RecommendationModel, HumanDecisionMode
 from app.services.risk_level_evaluator import current_evaluation, current_level
 from app.services.revenue_intelligence_engine import dependency_for_signal
 
-router = APIRouter()
+router = PermissionRouter()
 
 
 def _scoped_signal_query(db: Session, actor):
@@ -643,7 +644,9 @@ async def websocket_endpoint(websocket: WebSocket, token: str = ""):
         db = SessionLocal()
         try:
             user, _ = validate(db, token)
-            if user.role not in _STREAM_ROLES:
+            from app.api.permissions import effective_permissions, log_denial
+            if "signals.websocket_endpoint" not in effective_permissions(db, user):
+                log_denial(db, user, "signals.websocket_endpoint", "permission or assignment")
                 return None
             return {"role": user.role, "org_id": getattr(user, "org_id", None),
                     "clinic_id": getattr(user, "clinic_id", None)}

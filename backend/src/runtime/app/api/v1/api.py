@@ -1,14 +1,17 @@
 from app.api.v1.endpoints import outcomes
-from fastapi import APIRouter, Depends
+from fastapi import Depends
 # Import subsystem routers here when created
 from app.api.v1.endpoints import runtime, history
 from app.api.v1.endpoints import organizations, notifications
 from app.api.v1.endpoints import reality_connectors, signals, auth, insurance, audit, settings, encounters, super_admin, billing, clinics, pasme, pipeline, health, decisions, actions, decision_basis, action_lifecycle, financial_reports, patients, patient_flow, severity
 
 
-from app.models.user import UserRole
-from app.api.deps import get_current_user, RoleChecker
-api_router = APIRouter()
+from app.api.deps import get_current_user
+from app.api.permissions import PermissionRouter
+from app.api import clinic_chat
+
+api_router = PermissionRouter()
+api_router.include_router(clinic_chat.router, prefix="/pasme/chat", tags=["009_PASME"])
 # Register Phase 2 Subsystems
 # Auth is public
 api_router.include_router(auth.router, prefix="/auth", tags=["00_Authentication"])
@@ -20,10 +23,7 @@ protected = [Depends(get_current_user)]
 api_router.include_router(reality_connectors.router,
                           prefix="/reality",
                           tags=["000_Reality_Connectors"],
-                          # Connections are managed by administrators, inside their own scope (MS-001).
-                          dependencies=[Depends(RoleChecker([UserRole.CLINIC_ADMINISTRATOR.value,
-                                                             UserRole.ORGANIZATION_ADMINISTRATOR.value,
-                                                             UserRole.SYSTEM_ADMINISTRATOR.value]))])
+                          dependencies=protected)
 api_router.include_router(
     signals.router,
     prefix="/signals",
@@ -86,7 +86,7 @@ api_router.include_router(
 api_router.include_router(super_admin.router,
                           prefix="/super-admin",
                           tags=["006_Super_Admin"],
-                          dependencies=[Depends(RoleChecker([UserRole.SYSTEM_ADMINISTRATOR.value]))])
+                          dependencies=protected)
 api_router.include_router(pasme.router, prefix="/pasme", tags=["009_PASME"])
 
 api_router.include_router(billing.provider_router, prefix="/billing", tags=["007_Billing"])

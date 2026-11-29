@@ -554,8 +554,8 @@ def test_a026_readiness_gate_positive_and_negative(monkeypatch):
         res_un = client.post("/api/v1/auth/login", json={"email": unassigned_email, "password": "Test@123"})
         token_un = res_un.json()["access_token"]
         ready_un = client.get("/api/v1/health/ready", headers={"Authorization": f"Bearer {token_un}"})
-        assert ready_un.status_code == 503
-        assert ready_un.json()["detail"]["checks"]["role"] is False
+        assert ready_un.status_code == 403
+        assert ready_un.json()["detail"] == "Access denied"
 
         # Negative case: unauthenticated request -> 401
         ready_no_auth = client.get("/api/v1/health/ready")

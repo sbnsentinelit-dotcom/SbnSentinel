@@ -4,18 +4,18 @@ events. Staff actions are recorded as events or as actions with their connector 
 """
 from typing import Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from app.api.permissions import PermissionRouter
+from fastapi import Depends, HTTPException, Query
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from app.api.deps import RoleChecker
 from app.db.database import get_db
-from app.models.clinic import ClinicModel
 from app.models.patient_flow import ClinicRoomModel
 from app.models.user import User, UserRole
 from app.services import patient_flow_service as flow
 
-router = APIRouter()
+router = PermissionRouter()
 
 _READ_ROLES = [UserRole.SYSTEM_ADMINISTRATOR.value, UserRole.ORGANIZATION_ADMINISTRATOR.value,
                UserRole.CLINIC_MANAGER.value, UserRole.OPERATIONS_MANAGER.value, UserRole.PRACTICE_MANAGER.value,
@@ -26,20 +26,8 @@ _WRITE_ROLES = [UserRole.SYSTEM_ADMINISTRATOR.value, UserRole.ORGANIZATION_ADMIN
 
 
 def _clinic_for(user: User, db: Session, clinic_id: Optional[str]) -> str:
-    """The clinic the request is about: the user's own clinic; a system administrator names one."""
-    if user.role == UserRole.SYSTEM_ADMINISTRATOR.value:
-        if clinic_id:
-            return clinic_id
-        first = db.query(ClinicModel).order_by(ClinicModel.id).first()
-        if not first:
-            raise HTTPException(status_code=404, detail="No clinic configured")
-        return first.id
-    own = getattr(user, "clinic_id", None)
-    if not own:
-        raise HTTPException(status_code=403, detail="Missing required clinic scope")
-    if clinic_id and clinic_id != own:
-        raise HTTPException(status_code=403, detail="Cannot access another clinic's patient flow")
-    return own
+    from app.api.case_scope import selected_clinic
+    return selected_clinic(db, user, clinic_id).id
 
 
 def _actor(user: User) -> str:
@@ -58,21 +46,43 @@ def get_patient_flow(period: str = Query("Today"), department: Optional[str] = Q
                      priority: Optional[str] = Query(None), clinic_id: Optional[str] = Query(None),
                      db: Session = Depends(get_db), current_user: User = Depends(RoleChecker(_READ_ROLES))):
     clinic = _clinic_for(current_user, db, clinic_id)
-    return flow.snapshot(db, clinic, period=period, department=department, priority=priority)
+    snapshot = flow.snapshot(db, clinic, period=period, department=department, priority=priority)
+    if current_user.role == UserRole.READ_ONLY_AUDITOR.value:
+        from app.models.patient_flow import PatientFlowActionModel as Action
+        rows = db.query(Action.action_id, Action.action_type, Action.status, Action.created_at).filter_by(
+            clinic_id=clinic).order_by(Action.created_at.desc(), Action.id.desc()).limit(100)
+        return {**{key: snapshot[key] for key in ("clinic_id", "period", "as_of", "today", "total")},
+                "actions": [row._asdict() for row in rows]}
+    return snapshot
 
 
 @router.get("/providers")
-def get_providers(current_user: User = Depends(RoleChecker(_READ_ROLES))):
+def get_providers(clinic_id: Optional[str] = None, db: Session = Depends(get_db), current_user: User = Depends(RoleChecker(_READ_ROLES))):
     """The clinic's providers as its patient records name them, with their main specialty."""
     from app.services import workbook_dataset
-    specialty = workbook_dataset.provider_specialty()
-    return [{"name": p, "specialty": specialty.get(p)} for p in workbook_dataset.providers()]
+    from app.models.encounter import EncounterModel
+    from app.services.dubai_seed_service import DEMO_CLINIC_ID
+    clinic = _clinic_for(current_user, db, clinic_id)
+    if clinic == DEMO_CLINIC_ID:
+        names = workbook_dataset.providers()
+        if current_user.role == UserRole.READ_ONLY_AUDITOR.value:
+            return {"provider_count": len(names)}
+        specialty = workbook_dataset.provider_specialty()
+        return [{"name": name, "specialty": specialty.get(name)} for name in names]
+    providers = db.query(EncounterModel.provider_id).filter(
+        EncounterModel.clinic_id == clinic, EncounterModel.provider_id != "").distinct()
+    if current_user.role == UserRole.READ_ONLY_AUDITOR.value:
+        return {"provider_count": providers.count()}
+    return [{"name": name, "specialty": None} for name, in providers.order_by(EncounterModel.provider_id)]
 
 
 @router.get("/visits/{visit_id}/actions")
 def get_visit_actions(visit_id: str, clinic_id: Optional[str] = Query(None), db: Session = Depends(get_db),
                       current_user: User = Depends(RoleChecker(_READ_ROLES))):
-    return flow.visit_actions(db, _clinic_for(current_user, db, clinic_id), visit_id)
+    rows = flow.visit_actions(db, _clinic_for(current_user, db, clinic_id), visit_id)
+    if current_user.role == UserRole.READ_ONLY_AUDITOR.value:
+        return [{key: row.get(key) for key in ("action_id", "action_type", "status", "created_at")} for row in rows]
+    return rows
 
 
 class StatusReport(BaseModel):

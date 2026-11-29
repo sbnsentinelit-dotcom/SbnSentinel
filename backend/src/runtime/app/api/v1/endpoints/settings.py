@@ -1,6 +1,7 @@
 from datetime import datetime, timedelta
-from typing import List, Dict, Any, Optional
-from fastapi import APIRouter, Depends, HTTPException, Request
+from typing import List, Dict, Any, Optional, Union
+from app.api.permissions import PermissionRouter
+from fastapi import Depends, HTTPException, Request
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 from app.db.database import get_db
@@ -17,7 +18,7 @@ from app.core.access import (OPERATIONS_ROLES, SETTINGS_WRITERS, USER_ADMINS, CL
                              require_clinic, require_org, role_of, target_org, user_for)
 from app.services import session_service
 
-router = APIRouter()
+router = PermissionRouter()
 
 SETTINGS_READ_ROLES = OPERATIONS_ROLES + [UserRole.READ_ONLY_AUDITOR.value]
 _SETTING_FIELDS = tuple(k for k in SettingsUpdate.model_fields if k not in {"payment_card", "active_plan"})
@@ -83,11 +84,21 @@ def _response(row: SettingsModel) -> SettingsModel:
     return row
 
 
-@router.get("", response_model=SettingsResponse, dependencies=[Depends(RoleChecker(SETTINGS_READ_ROLES))])
+class DisplaySettings(BaseModel):
+    practice_name: Optional[str] = None
+    theme_mode: Optional[str] = None
+    timezone: Optional[str] = None
+    language: Optional[str] = None
+
+
+@router.get("", response_model=Union[SettingsResponse, DisplaySettings], dependencies=[Depends(RoleChecker(SETTINGS_READ_ROLES))])
 def get_settings(org_id: Optional[str] = None, clinic_id: Optional[str] = None, db: Session = Depends(get_db),
                  current_user: User = Depends(get_current_user)):
     """The configuration of the caller's organization (or clinic, for clinic roles or with clinic_id)."""
     owner_org, owner_clinic = _owner(db, current_user, org_id, clinic_id)
+    if current_user.role not in SETTINGS_WRITERS:
+        row = _row(db, owner_org, owner_clinic, create=False) or _row(db, owner_org, None, create=False)
+        return DisplaySettings(**{field: getattr(row, field, None) for field in DisplaySettings.model_fields})
     return _response(_row(db, owner_org, owner_clinic, create=True))
 
 

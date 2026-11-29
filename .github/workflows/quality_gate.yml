@@ -158,7 +158,7 @@ jobs:
         SECRET_KEY: "test-secret-key-for-ci"
         PYTHONPATH: "src/runtime"
       run: |
-        pytest tests/integration/test_ms001_foundation.py tests/integration/test_pr8_remediation.py tests/integration/test_ms002_finance.py -v
+        pytest tests/integration/test_ms001_foundation.py tests/integration/test_pr8_remediation.py tests/integration/test_ms002_finance.py tests/integration/test_ms002_permissions.py -v
 
     - name: Migration Round Trip (head -> p7 -> head)
       run: |
@@ -258,9 +258,9 @@ jobs:
         python -B -m alembic downgrade p7_waiting_room_evidence
         python -B -m alembic upgrade head
 
-    - name: MS-001 and MS-002 finance regressions on PostgreSQL
+    - name: MS-001 and MS-002 authorization regressions on PostgreSQL
       run: |
-        pytest tests/integration/test_ms001_foundation.py tests/integration/test_pr8_remediation.py tests/integration/test_ms002_finance.py -v
+        pytest tests/integration/test_ms001_foundation.py tests/integration/test_pr8_remediation.py tests/integration/test_ms002_finance.py tests/integration/test_ms002_permissions.py -v
 
     - name: Check out the pre-MS-001 migration source
       uses: actions/checkout@v4

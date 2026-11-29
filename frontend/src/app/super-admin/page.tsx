@@ -4,11 +4,13 @@ import { authStorage } from '@/utils/authStorage';
 import React, { useEffect, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { SuperAdminPanel } from '@/components/CommandCenter/SuperAdminPanel';
+import { usePermissions } from '@/hooks/usePermissions';
 import { signOut } from '@/utils/signOut';
 import { startSessionHeartbeat } from '@/utils/sessionActivity';
 
 export default function SuperAdminPage() {
   const router = useRouter();
+  const grants = usePermissions();
   const [isLoading, setIsLoading] = useState(true);
   const [user, setUser] = useState<any>(null);
 
@@ -17,18 +19,18 @@ export default function SuperAdminPage() {
 
   useEffect(() => {
     const token = authStorage().getItem('token');
-    const role = authStorage().getItem('userRole');
+    if (grants === null) return;
     const userData = authStorage().getItem('user');
 
-    if (!token || (role !== 'super_admin' && role !== 'System Administrator')) {
-      router.push('/');
+    if (!token || !grants.has('super_admin.get_platform_stats')) {
+      router.replace(token ? '/dashboard' : '/');
     } else {
       setUser(JSON.parse(userData || '{}'));
       setIsLoading(false);
     }
-  }, [router]);
+  }, [router, grants]);
 
-  if (isLoading) {
+  if (isLoading || !grants?.has('super_admin.get_platform_stats')) {
     return (
       <div className="h-screen w-screen bg-[#0B1121] flex items-center justify-center">
         <div className="w-10 h-10 border-4 border-slate-700 border-t-[#EEEAFE]0 rounded-full animate-spin"></div>
@@ -38,6 +40,7 @@ export default function SuperAdminPage() {
 
   return (
     <SuperAdminPanel 
+      canReadInvoices={grants.has('billing.get_invoices')}
       user={user} 
       onLogout={async () => {
         await signOut();

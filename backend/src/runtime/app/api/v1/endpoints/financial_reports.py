@@ -1,4 +1,5 @@
-from fastapi import APIRouter, Depends, Query, Request, Response
+from app.api.permissions import PermissionRouter
+from fastapi import Depends, Query, Request, Response
 from typing import Optional
 from datetime import datetime, timezone
 from sqlalchemy.orm import Session
@@ -9,7 +10,7 @@ from app.models.financial_reporting import ReportSnapshotModel
 from app.models.user import User
 from app.services.financial_reporting_service import financial_reporting_service
 
-router = APIRouter()
+router = PermissionRouter()
 
 
 def _default_dates():

@@ -158,7 +158,9 @@ def validate(db: Session, token: str):
         raise SessionEnded(401, f"Session ended ({reason})")
     from app.core.access import org_is_suspended, is_platform
     if not is_platform(user) and org_is_suspended(db, user.org_id):
-        raise SessionEnded(403, "Your organization is suspended")
+        from app.api.permissions import log_denial
+        log_denial(db, user, "session.access", "suspended organization", "organization", user.org_id)
+        raise SessionEnded(403, "Access denied")
     user._session_id = sid
     return user, row
 

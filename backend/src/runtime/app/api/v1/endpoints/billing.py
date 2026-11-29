@@ -6,22 +6,22 @@ import os
 import uuid
 from typing import Literal, Optional
 
+from app.api.permissions import PermissionRouter
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_user
 from app.api.finance_access import (
-    BILLING_READ, BILLING_WRITE, REPORT_READ, REPORT_WRITE, billing_org,
-    billing_reader, billing_writer, refuse, valid_assignment,
+    billing_org, billing_reader, billing_writer, refuse,
 )
-from app.core.access import record, role_of, is_platform
+from app.core.access import record, is_platform
 from app.db.database import get_db
 from app.models.billing import Invoice, Subscription
 from app.models.organization import OrganizationModel
 from app.models.user import User
 
-router = APIRouter()
+router = PermissionRouter()
 provider_router = APIRouter()
 Plan = Literal["starter", "professional", "enterprise"]
 # Subscription checkout is denominated in USD cents.
@@ -31,10 +31,12 @@ PLANS = {"starter": ("Sentinel Starter", 0), "professional": ("Sentinel Pro", 19
 
 @router.get("/access")
 def finance_access(actor: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    role = role_of(actor) if valid_assignment(db, actor) else None
-    return {"report_view": role in REPORT_READ, "report_export": role in REPORT_WRITE,
-            "billing_view": role in BILLING_READ, "billing_manage": role in BILLING_WRITE,
-            "select_tenant": is_platform(actor)}
+    from app.api.permissions import effective_permissions
+    grants = effective_permissions(db, actor)
+    return {"report_view": "financial_reports.get_owner_summary" in grants,
+            "report_export": "financial_reports.download_snapshot_csv" in grants,
+            "billing_view": "billing.get_subscription" in grants,
+            "billing_manage": "billing.select_plan" in grants, "select_tenant": is_platform(actor)}
 
 
 def provider():

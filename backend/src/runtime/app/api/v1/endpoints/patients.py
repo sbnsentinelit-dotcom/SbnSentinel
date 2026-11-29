@@ -3,11 +3,15 @@ import os
 import json
 from datetime import datetime, timedelta
 from typing import List, Dict, Any, Optional
-from fastapi import APIRouter, Query, Response, Depends
+from app.api.permissions import PermissionRouter
+from fastapi import Query, Response, Depends
 from app.api.deps import get_scoped_user
+from app.api.case_scope import selected_clinic
+from app.db.database import get_db
+from sqlalchemy.orm import Session
 from app.models.user import User
 
-router = APIRouter()
+router = PermissionRouter()
 
 _cached_patients = None
 
@@ -163,6 +167,8 @@ def _get_all_raw_patients() -> List[Dict[str, Any]]:
 @router.get("/", response_model=List[Dict[str, Any]])
 def get_all_uae_patients(
     response: Response,
+    clinic_id: Optional[str] = None,
+    db: Session = Depends(get_db),
     page: Optional[int] = Query(None, ge=1),
     page_size: Optional[int] = Query(None, ge=1, le=500),
     search: Optional[str] = Query(None),
@@ -173,7 +179,9 @@ def get_all_uae_patients(
     """
     Returns UAE Patient Master Directory matching the Dubai Clinic dataset with backend pagination.
     """
-    patients = _get_all_raw_patients()
+    from app.services.dubai_seed_service import DEMO_CLINIC_ID
+    clinic = selected_clinic(db, current_user, clinic_id)
+    patients = _get_all_raw_patients() if clinic.id == DEMO_CLINIC_ID else []
 
     if search:
         s = search.lower().strip()

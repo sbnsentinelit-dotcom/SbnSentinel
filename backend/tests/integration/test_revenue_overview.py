@@ -9,6 +9,7 @@ import io
 import uuid
 from datetime import date, timedelta
 
+from matrix_accounts import assigned_user
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
@@ -20,7 +21,7 @@ from app.main import app
 from app.models.encounter import EncounterModel
 from app.models.financial_reporting import FinancialPaymentReceiptModel
 from app.models.signal import SignalModel
-from app.models.user import User, UserRole
+from app.models.user import UserRole
 from app.services import revenue_overview as rev
 from app.services.revenue_intelligence_engine import SLOT_DEPENDENCY, dependency_for_signal, revenue_fields
 
@@ -157,8 +158,7 @@ def test_percentages_always_add_up_to_100():
 
 def _login(clinic_id):
     def user():
-        return User(id=1, email="manager@test.local", role=UserRole.CLINIC_MANAGER.value, org_id="ORG-REV",
-                    clinic_id=clinic_id, is_active=True, hashed_password="x")
+        return assigned_user(UserRole.CLINIC_MANAGER.value, "ORG-REV", clinic_id)
     app.dependency_overrides[get_current_user] = user
 
 

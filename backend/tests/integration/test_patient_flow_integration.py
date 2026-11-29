@@ -5,6 +5,7 @@ the recorded staff actions (Production Check 05, tests 1 and 7, and the clinic s
 import uuid
 from datetime import datetime, timedelta
 
+from matrix_accounts import assigned_user
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
@@ -17,7 +18,7 @@ from app.models.encounter import EncounterModel
 from app.models.patient_flow import (
     ARRIVED, CONSULT_START, READY, ClinicRoomModel, PatientFlowActionModel, VisitEventModel,
 )
-from app.models.user import User, UserRole
+from app.models.user import UserRole
 from app.services import workbook_dataset
 from app.services.patient_flow_service import ensure_rooms, snapshot
 from app.services.visit_generator import plan_day, sync_generated_events
@@ -105,8 +106,7 @@ def clinic():
 
 def _login(clinic_id, role=UserRole.FRONT_DESK.value):
     def user():
-        return User(id=1, email="frontdesk@test.local", role=role, org_id="ORG-PF", clinic_id=clinic_id,
-                    is_active=True, hashed_password="x")
+        return assigned_user(role, "ORG-PF", clinic_id, "frontdesk@test.local")
     app.dependency_overrides[get_current_user] = user
 
 
@@ -247,7 +247,7 @@ def test_call_is_recorded_once_per_key_and_rooms_are_checked(clinic):
 
 def test_clinic_scope_is_enforced(clinic):
     _login(clinic)
-    assert client.get("/api/v1/patient-flow?clinic_id=OTHER-CLINIC").status_code == 403
+    assert client.get("/api/v1/patient-flow?clinic_id=OTHER-CLINIC").status_code == 404
     _login(None)
     assert client.get("/api/v1/patient-flow").status_code == 403
     _login(clinic, role=UserRole.READ_ONLY_AUDITOR.value)

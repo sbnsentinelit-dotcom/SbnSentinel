@@ -142,6 +142,9 @@ def user_for(db: Session, actor: User, user_id: int) -> User:
             raise HTTPException(status_code=404, detail="User not found")
         if role_of(actor) == R.CLINIC_ADMINISTRATOR.value and target.clinic_id != require_clinic(actor, db):
             raise HTTPException(status_code=404, detail="User not found")
+    if role_of(actor) == R.CLINIC_ADMINISTRATOR.value and target.id != actor.id:
+        if role_of(target) not in [*ASSIGNABLE[R.CLINIC_ADMINISTRATOR.value], R.UNASSIGNED.value]:
+            raise HTTPException(status_code=403, detail="Cannot manage this role")
     from app.models.user import role_rank
     if target.id != actor.id and role_rank(target.role) > role_rank(actor.role):
         raise HTTPException(status_code=403, detail="Cannot manage a user with a higher role")

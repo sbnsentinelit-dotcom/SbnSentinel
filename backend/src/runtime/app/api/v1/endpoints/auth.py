@@ -1,6 +1,7 @@
 from datetime import timedelta, datetime
 from typing import Optional
-from fastapi import APIRouter, Depends, HTTPException, BackgroundTasks
+from app.api.permissions import PermissionRouter
+from fastapi import Depends, HTTPException, BackgroundTasks
 from sqlalchemy.orm import Session
 from app.db.database import get_db
 from app.models.user import User, ROLE_LABELS, canonical_role
@@ -15,7 +16,14 @@ from app.services import session_service
 from app.api.deps import get_current_user
 from fastapi import Request
 
-router = APIRouter()
+router = PermissionRouter()
+
+
+@router.get("/permissions")
+def permissions(current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    from app.api.permissions import effective_permissions
+    return {"permissions": sorted(effective_permissions(db, current_user))}
+
 
 _ip_rate_limits = {}
 

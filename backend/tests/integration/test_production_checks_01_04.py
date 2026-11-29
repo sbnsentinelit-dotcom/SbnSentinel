@@ -6,6 +6,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from unittest.mock import MagicMock
 
+from matrix_accounts import assigned_user
 import pytest
 from fastapi.testclient import TestClient
 
@@ -15,7 +16,7 @@ from app.db.database import SessionLocal
 from app.main import app
 from app.models.connector import ConnectorModel
 from app.models.signal import SignalModel
-from app.models.user import User, UserRole
+from app.models.user import UserRole
 
 client = TestClient(app)
 
@@ -139,8 +140,7 @@ def test_connected_status_alone_does_not_make_a_connector_ready():
 
 def test_provider_list_comes_from_the_clinic_records():
     def user():
-        return User(id=1, email="pc@test.local", role=UserRole.ORGANIZATION_ADMINISTRATOR.value,
-                    org_id="ORG-PC", clinic_id="CLINIC-PC", is_active=True, hashed_password="x")
+        return assigned_user(UserRole.ORGANIZATION_ADMINISTRATOR.value, "ORG-UAE-01", "DXB-CLINIC-01")
     app.dependency_overrides[get_current_user] = user
     try:
         res = client.get("/api/v1/patient-flow/providers")
@@ -230,8 +230,7 @@ def test_severity_checks_use_the_open_claims_and_roster(clinic):
     db.close()
 
     def manager():
-        return User(id=2, email="m@test.local", role=UserRole.CLINIC_MANAGER.value, org_id="ORG-PC",
-                    clinic_id=clinic, is_active=True, hashed_password="x")
+        return assigned_user(UserRole.CLINIC_MANAGER.value, "ORG-PC", clinic, "m@test.local")
     app.dependency_overrides[get_current_user] = manager
     try:
         body = client.get("/api/v1/severity/checks").json()

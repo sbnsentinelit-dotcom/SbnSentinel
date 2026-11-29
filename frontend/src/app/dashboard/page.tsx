@@ -14,6 +14,7 @@ import { SignalFeed } from '@/components/CommandCenter/SignalFeed';
 import { RevenueImpact } from '@/components/CommandCenter/RevenueImpact';
 import { ConnectorsView } from '@/components/CommandCenter/ConnectorsView';
 import { IntelligenceView } from '@/components/CommandCenter/IntelligenceView';
+import { VisitAuditView } from '@/components/CommandCenter/VisitAuditView';
 import { PatientFlowView } from '@/components/CommandCenter/PatientFlowView';
 import { ScheduleOptimizerView } from '@/components/CommandCenter/ScheduleOptimizerView';
 import { ClinicalLogsView } from '@/components/CommandCenter/ClinicalLogsView';
@@ -42,22 +43,47 @@ interface ClinicalReminder {
 }
 
 import { useRouter } from 'next/navigation';
+import { tabPermissions, usePermissions } from '@/hooks/usePermissions';
 
 export default function Dashboard() {
   const router = useRouter();
   const [isLoggedIn, setIsLoggedIn] = useState(false);
   const [isLoading, setIsLoading] = useState(true);
   const [isBooting, setIsBooting] = useState(true);
-  const [activeTab, setActiveTab] = useState('dashboard');
+  const [requestedTab, setActiveTab] = useState('dashboard');
+  const grants = usePermissions();
+  const can = (key: string) => grants?.has(key) === true;
+  const canOpen = (tab: string) => can(tabPermissions[tab]);
+  const activeTab = canOpen(requestedTab) ? requestedTab : 'denied';
+  const signalsAllowed = canOpen('signals');
+  const inboxAllowed = can('notifications.inbox');
+  const [scopeClinic, setScopeClinic] = useState('');
+  const [clinicOptions, setClinicOptions] = useState<Array<{id: string; name: string}>>([]);
+  const clinicDirectory = can('clinics.get_clinics');
+  const flowAllowed = canOpen('patient-flow') && !!scopeClinic;
+  const providersAllowed = can('patient_flow.get_providers') && can('encounters.get_all_encounters');
   // Greeting follows UAE time and is refreshed every minute so it changes while the page stays open.
   const [greeting, setGreeting] = useState(() => uaeGreeting());
   useEffect(() => {
     const timer = setInterval(() => setGreeting(uaeGreeting()), 60 * 1000);
     return () => clearInterval(timer);
   }, []);
-  const [activeContact, setActiveContact] = useState<string | null>(null);
   const [userRole, setUserRole] = useState('org_admin');
   const [currentUser, setCurrentUser] = useState<any>(null);
+  const uid = currentUser?.id;
+  useEffect(() => {
+    if (!uid || !clinicDirectory) return;
+    let active = true;
+    fetchWithAuth('/api/v1/clinics/').then(r => r.json()).then((rows: Array<{id: string; name: string}>) => {
+      if (!active) return;
+      const key = 'clinical-clinic:' + uid;
+      const preferred = sessionStorage.getItem(key) || currentUser.clinic_id;
+      const choice = rows.find(row => row.id === preferred)?.id || (rows.length === 1 ? rows[0].id : '');
+      sessionStorage.setItem(key, choice);
+      setScopeClinic(choice); setClinicOptions(rows);
+    }).catch(() => { if (active) { setScopeClinic(''); setClinicOptions([]); } });
+    return () => { active = false; };
+  }, [uid, clinicDirectory, currentUser?.clinic_id]);
   const [isDarkMode, setIsDarkMode] = useState(() => {
     // Set dark class immediately to avoid flash of light mode
     if (typeof document !== 'undefined') {
@@ -73,12 +99,13 @@ export default function Dashboard() {
   const inboxSequence = React.useRef(0);
   const loadInbox = React.useCallback(async () => {
     const sequence = ++inboxSequence.current;
+    if (!inboxAllowed) { setInbox(null); return; }
     try {
       const res = await fetchWithAuth(`${process.env.NEXT_PUBLIC_BACKEND_URL || ''}/api/v1/notifications?limit=50&status=${inboxFilter}`);
       const data = await res.json();
       if (sequence === inboxSequence.current) setInbox(data);
     } catch { if (sequence === inboxSequence.current) setInbox(null); }
-  }, [inboxFilter]);
+  }, [inboxFilter, inboxAllowed]);
   const markRead = async (id: string) => {
     try {
       await fetchWithAuth(`${process.env.NEXT_PUBLIC_BACKEND_URL || ''}/api/v1/notifications/${id}/read`, { method: 'POST' });
@@ -108,17 +135,23 @@ export default function Dashboard() {
   // Dynamic Settings States synced globally
   const [practiceName, setPracticeName] = useState('Sentinel');
   const [activePlan, setActivePlan] = useState('');
-  const [finance, setFinance] = useState({report_view: false, report_export: false,
-    billing_view: false, billing_manage: false, select_tenant: false});
+  const [selectTenant, setSelectTenant] = useState<boolean | null>(null);
+  const finance = {
+    report_view: can('financial_reports.get_owner_summary'),
+    report_export: can('financial_reports.download_snapshot_csv'),
+    billing_view: can('billing.get_subscription'),
+    billing_manage: can('billing.select_plan'),
+    select_tenant: selectTenant === true,
+  };
   const [financeOrg, setFinanceOrg] = useState('');
   const [financeOrgs, setFinanceOrgs] = useState<{id: string; name: string}[]>([]);
-  const financeReady = !finance.select_tenant || !!financeOrg;
+  const financeReady = selectTenant !== null && (!selectTenant || !!financeOrg);
   useEffect(() => {
     if (!authStorage().getItem('token')) return;
     let active = true;
     fetchWithAuth('/api/v1/billing/access').then(r => r.json()).then(async grants => {
       if (!active) return;
-      setFinance(grants);
+      setSelectTenant(grants.select_tenant);
       if (grants.select_tenant) {
         const rows = await (await fetchWithAuth('/api/v1/organizations')).json();
         if (active) setFinanceOrgs(rows);
@@ -132,28 +165,6 @@ export default function Dashboard() {
   const [activeModelName, setActiveModelName] = useState('GPT-4o');
   
   // Interactive Chat States
-  const [activeChat, setActiveChat] = useState<any | null>(null);
-  const [newMessageText, setNewMessageText] = useState('');
-  const [chatMessages, setChatMessages] = useState<any[]>(() => {
-    if (typeof window !== 'undefined') {
-      const saved = localStorage.getItem('sentinel_team_chats');
-      if (saved) {
-        try {
-          return JSON.parse(saved);
-        } catch (e) {}
-      }
-    }
-    return [
-      { sender: 'City Heart - Dr Jenkins', text: 'Daily encounter charts auto-coded and submitted.', time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }), isMe: false },
-      { sender: 'Vijay Maurya', text: 'Operations and patient flow running smoothly.', time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }), isMe: false }
-    ];
-  });
-
-  useEffect(() => {
-    if (typeof window !== 'undefined' && chatMessages.length > 0) {
-      localStorage.setItem('sentinel_team_chats', JSON.stringify(chatMessages));
-    }
-  }, [chatMessages]);
   const [toastMessage, setToastMessage] = useState<{ msg: string; type?: string } | null>(null);
 
   useEffect(() => {
@@ -179,11 +190,13 @@ export default function Dashboard() {
   const [dailyStats, setDailyStats] = useState<Array<{ signals: number; patient_flow: number; critical: number; decisions: number }>>([]);
 
   useEffect(() => {
+    if (!signalsAllowed) return;
     dispatch(fetchHistoricalSignals({ provider: selectedProvider, date_range: selectedDate }));
     dispatch(fetchSignalSummary({ provider: selectedProvider, date_range: selectedDate }));
-  }, [dispatch, selectedProvider, selectedDate]);
+  }, [dispatch, selectedProvider, selectedDate, signalsAllowed]);
 
   useEffect(() => {
+    if (!signalsAllowed) return;
     let cancelled = false;
     fetchWithAuth(`${process.env.NEXT_PUBLIC_BACKEND_URL || ''}/api/v1/signals/daily-stats?days=7`)
       .then(async (res) => {
@@ -193,7 +206,7 @@ export default function Dashboard() {
       })
       .catch(() => { if (!cancelled) setDailyStats([]); });
     return () => { cancelled = true; };
-  }, [signals.length, stats.actionsTaken]);
+  }, [signals.length, stats.actionsTaken, signalsAllowed]);
 
   const cardTrend = (key: 'signals' | 'patient_flow' | 'critical' | 'decisions') =>
     trendFromDaily(dailyStats.map((d) => d[key]));
@@ -210,26 +223,29 @@ export default function Dashboard() {
   // The clinic's providers as its records name them (for the provider filter).
   const [providers, setProviders] = useState<Array<{ name: string; specialty: string | null }>>([]);
   useEffect(() => {
+    if (!providersAllowed || !scopeClinic) { setProviders([]); return; }
     let cancelled = false;
     fetchWithAuth(`${process.env.NEXT_PUBLIC_BACKEND_URL || ''}/api/v1/patient-flow/providers`)
       .then(async (res) => { if (res.ok && !cancelled) setProviders(await res.json()); })
       .catch(() => { if (!cancelled) setProviders([]); });
     return () => { cancelled = true; };
-  }, []);
+  }, [providersAllowed, scopeClinic]);
 
   // Today's patient flow split, calculated from the clinic's visit events.
   const [flowToday, setFlowToday] = useState<{ arrivals: number; waiting: number; in_care: number; checked_out: number } | null>(null);
   useEffect(() => {
     let cancelled = false;
+    setFlowToday(null);
+    if (!flowAllowed) return;
     const load = () => fetchWithAuth(`${process.env.NEXT_PUBLIC_BACKEND_URL || ''}/api/v1/patient-flow?period=Today`)
       .then(async (res) => { if (res.ok && !cancelled) setFlowToday((await res.json())?.today || null); })
       .catch(() => { if (!cancelled) setFlowToday(null); });
     load();
     const timer = setInterval(load, 30000);
     return () => { cancelled = true; clearInterval(timer); };
-  }, []);
+  }, [flowAllowed, scopeClinic]);
 
-  useSignalStream({ provider: selectedProvider, date_range: selectedDate });
+  useSignalStream({ provider: selectedProvider, date_range: selectedDate }, signalsAllowed);
 
   const [toast, setToast] = useState<string | null>(null);
   const [mounted, setMounted] = useState(false);
@@ -244,9 +260,10 @@ export default function Dashboard() {
     return () => window.removeEventListener('close-mobile-menu', handleCloseMenu);
   }, []);
 
+  const reminderKey = currentUser?.id ? ['clinicalReminders', currentUser.id, currentUser.org_id, currentUser.clinic_id].join(':') : null;
   const loadRemindersFromStorage = () => {
     if (typeof window !== 'undefined') {
-      const saved = localStorage.getItem('clinicalReminders');
+      const saved = (reminderKey ? localStorage.getItem(reminderKey) : null);
       if (saved) {
         try {
           setReminders(JSON.parse(saved));
@@ -263,15 +280,15 @@ export default function Dashboard() {
     return () => {
       window.removeEventListener('clinicalRemindersUpdated', loadRemindersFromStorage);
     };
-  }, []);
+  }, [reminderKey]);
 
   // Sync with signals
   useEffect(() => {
-    if (!signals || signals.length === 0) return;
+    if (!signalsAllowed || !reminderKey || !signals || signals.length === 0) return;
     
     let savedReminders: ClinicalReminder[] = [];
     if (typeof window !== 'undefined') {
-      const saved = localStorage.getItem('clinicalReminders');
+      const saved = (reminderKey ? localStorage.getItem(reminderKey) : null);
       if (saved) {
         try {
           savedReminders = JSON.parse(saved);
@@ -300,7 +317,7 @@ export default function Dashboard() {
     });
 
     setReminders(merged);
-    localStorage.setItem('clinicalReminders', JSON.stringify(merged));
+    if (reminderKey) localStorage.setItem(reminderKey, JSON.stringify(merged));
   }, [signals]);
 
   const handleAddReminder = () => {
@@ -314,7 +331,7 @@ export default function Dashboard() {
     };
     const updated = [newReminder, ...reminders];
     setReminders(updated);
-    localStorage.setItem('clinicalReminders', JSON.stringify(updated));
+    if (reminderKey) localStorage.setItem(reminderKey, JSON.stringify(updated));
     setNewReminderText('');
     setShowAddReminderInput(false);
     
@@ -335,7 +352,7 @@ export default function Dashboard() {
       return r;
     });
     setReminders(updated);
-    localStorage.setItem('clinicalReminders', JSON.stringify(updated));
+    if (reminderKey) localStorage.setItem(reminderKey, JSON.stringify(updated));
   };
 
   // Check for active session token and load settings on page load
@@ -403,7 +420,7 @@ export default function Dashboard() {
     setIsLoading(false);
   }, [router]);
 
-  if (isLoading) {
+  if (isLoading || grants === null) {
     return (
       <div className="h-screen w-screen bg-[#0B1121] flex items-center justify-center">
         <div className="w-10 h-10 border-4 border-slate-700 border-t-[#EEEAFE]0 rounded-full animate-spin"></div>
@@ -471,20 +488,20 @@ export default function Dashboard() {
             <div>
               <p className="text-[9px] font-black text-white/60 uppercase tracking-[0.2em] mb-3 px-4">Dashboard</p>
               <div className="space-y-1">
-                <SidebarItem icon={LayoutDashboard} label="Command Center" active={activeTab === 'dashboard'} onClick={() => setActiveTab('dashboard')} />
+                {canOpen('dashboard') && <SidebarItem icon={LayoutDashboard} label="Command Center" active={activeTab === 'dashboard'} onClick={() => setActiveTab('dashboard')} />}
               </div>
             </div>
 
             <div>
               <p className="text-[9px] font-black text-white/60 uppercase tracking-[0.2em] mb-3 px-4">Operations</p>
               <div className="space-y-1">
-                {['org_admin', 'clinic_admin', 'ops_manager', 'practice_manager', 'staff'].includes(userRole) && (
+                {canOpen('patient-flow') && (
                   <SidebarItem icon={Users} label="Patient Flow" active={activeTab === 'patient-flow'} onClick={() => { setActiveTab('patient-flow'); setIsMobileMenuOpen(false); }} />
                 )}
-                {['org_admin', 'clinic_admin', 'practice_manager'].includes(userRole) && (
+                {canOpen('clinical-logs') && (
                   <SidebarItem icon={FileText} label="Clinical Logs" active={activeTab === 'clinical-logs'} onClick={() => { setActiveTab('clinical-logs'); setIsMobileMenuOpen(false); }} />
                 )}
-                <SidebarItem icon={MessageSquare} label="Team Messaging" active={activeTab === 'team-messaging'} onClick={() => { setActiveTab('team-messaging'); setIsMobileMenuOpen(false); }} />
+                {canOpen('team-messaging') && <SidebarItem icon={MessageSquare} label="Team Messaging" active={activeTab === 'team-messaging'} onClick={() => { setActiveTab('team-messaging'); setIsMobileMenuOpen(false); }} />}
               </div>
             </div>
 
@@ -500,33 +517,33 @@ export default function Dashboard() {
             <div>
               <p className="text-[9px] font-black text-white/60 uppercase tracking-[0.2em] mb-3 px-4">Reports & Insights</p>
               <div className="space-y-1">
-                <SidebarItem icon={BrainCircuit} label="Intelligence Reports" active={activeTab === 'intelligence'} onClick={() => { setActiveTab('intelligence'); setIsMobileMenuOpen(false); }} />
-                <SidebarItem icon={Cpu} label="Signals History" active={activeTab === 'signals'} onClick={() => { setActiveTab('signals'); setIsMobileMenuOpen(false); }} />
+                {canOpen('intelligence') && <SidebarItem icon={BrainCircuit} label="Intelligence Reports" active={activeTab === 'intelligence'} onClick={() => { setActiveTab('intelligence'); setIsMobileMenuOpen(false); }} />}
+                {canOpen('signals') && <SidebarItem icon={Cpu} label="Signals History" active={activeTab === 'signals'} onClick={() => { setActiveTab('signals'); setIsMobileMenuOpen(false); }} />}
               </div>
             </div>
 
-            {['super_admin', 'org_admin', 'clinic_admin'].includes(userRole) && (
+            {(canOpen('audit-logs') || canOpen('settings-team')) && (
               <div>
                 <p className="text-[9px] font-black text-white/60 uppercase tracking-[0.2em] mb-3 px-4">Administration</p>
                 <div className="space-y-1">
-                  <SidebarItem icon={Users} label="User Management" active={activeTab === 'settings-team'} onClick={() => { setActiveTab('settings-team'); setIsMobileMenuOpen(false); }} />
-                  <SidebarItem icon={ClipboardList} label="Audit Logs" active={activeTab === 'audit-logs'} onClick={() => { setActiveTab('audit-logs'); setIsMobileMenuOpen(false); }} />
+                  {canOpen('settings-team') && <SidebarItem icon={Users} label="User Management" active={activeTab === 'settings-team'} onClick={() => { setActiveTab('settings-team'); setIsMobileMenuOpen(false); }} />}
+                  {canOpen('audit-logs') && <SidebarItem icon={ClipboardList} label="Audit Logs" active={activeTab === 'audit-logs'} onClick={() => { setActiveTab('audit-logs'); setIsMobileMenuOpen(false); }} />}
                 </div>
               </div>
             )}
 
-            {['super_admin', 'org_admin', 'clinic_admin'].includes(userRole) && (
+            {(canOpen('settings-general') || canOpen('settings-notifications')) && (
               <div>
                 <p className="text-[9px] font-black text-white/60 uppercase tracking-[0.2em] mb-3 px-4">Settings</p>
                 <div className="space-y-1">
-                  <SidebarItem icon={Database} label="Connect Your API" active={activeTab === 'settings-integrations' || activeTab === 'connectors'} onClick={() => { setActiveTab('settings-integrations'); setIsMobileMenuOpen(false); }} />
-                  {['super_admin', 'org_admin'].includes(userRole) && (
+                  {canOpen('settings-integrations') && <SidebarItem icon={Database} label="Connect Your API" active={activeTab === 'settings-integrations' || activeTab === 'connectors'} onClick={() => { setActiveTab('settings-integrations'); setIsMobileMenuOpen(false); }} />}
+                  {canOpen('settings-clinics') && (
                     <SidebarItem icon={Building2} label="Clinics & Facilities" active={activeTab === 'settings-clinics'} onClick={() => { setActiveTab('settings-clinics'); setIsMobileMenuOpen(false); }} />
                   )}
                   {finance.billing_view && <SidebarItem icon={CreditCard} label="Billing & Plans" active={activeTab === 'settings-billing'} onClick={() => { setActiveTab('settings-billing'); setIsMobileMenuOpen(false); }} />}
                   <SidebarItem icon={Bell} label="Notifications" active={isNotifOpen} onClick={() => { loadInbox(); setIsNotifOpen(true); setIsProfileOpen(false); setIsMsgOpen(false); setIsMobileMenuOpen(false); }} />
-                  <SidebarItem icon={Shield} label="Security & Compliance" active={activeTab === 'settings-security'} onClick={() => { setActiveTab('settings-security'); setIsMobileMenuOpen(false); }} />
-                  {['super_admin'].includes(userRole) && (
+                  {canOpen('settings-security') && <SidebarItem icon={Shield} label="Security & Compliance" active={activeTab === 'settings-security'} onClick={() => { setActiveTab('settings-security'); setIsMobileMenuOpen(false); }} />}
+                  {canOpen('settings-general') && (
                     <SidebarItem icon={Building2} label="Organization Details" active={activeTab === 'settings-general'} onClick={() => { setActiveTab('settings-general'); setIsMobileMenuOpen(false); }} />
                   )}
                 </div>
@@ -535,7 +552,7 @@ export default function Dashboard() {
           </div>
 
           <div className="p-4 space-y-1 border-t border-white/10 bg-white/5 rounded-b-[24px]">
-            <SidebarItem icon={HelpCircle} label="Help & Support" active={activeTab === 'help'} onClick={() => setActiveTab('help')} />
+            {canOpen('help') && <SidebarItem icon={HelpCircle} label="Help & Support" active={activeTab === 'help'} onClick={() => setActiveTab('help')} />}
             <SidebarItem icon={LogOut} label="Disconnect" active={false} onClick={async () => { await signOut(); router.push('/'); }} className="mt-2 text-rose-400 hover:bg-rose-500/10 hover:text-rose-300 border border-transparent hover:border-rose-500/20" />
           </div>
         </aside>
@@ -595,7 +612,7 @@ export default function Dashboard() {
                         {inbox ? (inbox.items.length === 0 ? (
                           <div className="p-6 text-center text-xs text-white/50">No notifications.</div>
                         ) : inbox.items.map((n: any) => (
-                            <button type="button" key={n.id} onClick={() => { markRead(n.id); setReturnTab(activeTab); setActiveSignalId(n.id); setActiveTab('signals-detail'); setIsNotifOpen(false); }} className={`w-full text-left p-3 border-b border-white/10 hover:bg-white/10 cursor-pointer transition-colors flex gap-3 focus:outline-none focus:ring-2 focus:ring-inset focus:ring-blue-400 ${n.read ? 'opacity-60' : ''}`}>
+                            <button type="button" key={n.id} onClick={() => { markRead(n.id); if (signalsAllowed) { setReturnTab(activeTab); setActiveSignalId(n.id); setActiveTab('signals-detail'); } setIsNotifOpen(false); }} className={`w-full text-left p-3 border-b border-white/10 hover:bg-white/10 cursor-pointer transition-colors flex gap-3 focus:outline-none focus:ring-2 focus:ring-inset focus:ring-blue-400 ${n.read ? 'opacity-60' : ''}`}>
                               <div className={`mt-1 w-2 h-2 rounded-full flex-shrink-0 ${n.risk_level === 'Critical' || n.risk_level === 'High' ? 'bg-[#EF4444]' : n.risk_level === 'Moderate' ? 'bg-[#F59E0B]' : 'bg-[#10B981]'}`}></div>
                               <div className="min-w-0 flex-1">
                                 <p className="text-xs font-bold text-white truncate">{n.source} • {n.type}{n.read ? ' • Read' : ''}</p>
@@ -608,55 +625,16 @@ export default function Dashboard() {
                         )}
                       </div>
                       <div className="p-2 border-t border-white/10 text-center">
-                        <button onClick={() => { setActiveTab('signals'); setIsNotifOpen(false); }} className="text-xs font-bold text-blue-400 hover:text-blue-300 cursor-pointer">View Signals Hub</button>
+                        {signalsAllowed && <button onClick={() => { setActiveTab('signals'); setIsNotifOpen(false); }} className="text-xs font-bold text-blue-400 hover:text-blue-300 cursor-pointer">View Signals Hub</button>}
                       </div>
                     </div>
                   )}
                 </div>
 
-                {/* Messages - Live Team Communications */}
-                <div className="relative">
-                  <button
-                    onClick={() => { setIsMsgOpen(!isMsgOpen); setIsNotifOpen(false); setIsProfileOpen(false); }}
-                    className="relative hover:text-white transition-colors cursor-pointer"
-                  >
-                    <Mail className="w-5 h-5 text-white/80 hover:text-white" />
-                    {chatMessages.length > 0 && (
-                      <span className="absolute -top-1.5 -right-1.5 w-4 h-4 bg-[#2563EB] text-white text-[9px] font-bold rounded-full flex items-center justify-center border-2 border-[#120524]">
-                        {chatMessages.length}
-                      </span>
-                    )}
-                  </button>
-                  {isMsgOpen && (
-                    <div className="absolute right-0 mt-4 w-80 bg-[#120524] border border-white/10 rounded-[16px] premium-shadow z-50 animate-in fade-in slide-in-from-top-2">
-                      <div className="p-3 border-b border-white/10 flex justify-between items-center">
-                        <p className="text-sm font-bold text-white">Team Chat ({chatMessages.length})</p>
-                        <button type="button" onClick={() => setIsMsgOpen(false)} className="text-xs text-blue-400 font-bold hover:underline focus:outline-none focus:ring-2 focus:ring-blue-400 rounded-sm">Close</button>
-                      </div>
-                      <div className="max-h-80 overflow-y-auto custom-scrollbar">
-                        {chatMessages.length === 0 ? (
-                          <div className="p-6 text-center text-xs text-white/50">No messages in team inbox.</div>
-                        ) : (
-                          chatMessages.map((m: any, i: number) => (
-                            <button type="button" key={i} onClick={() => { setActiveChat(m.sender); setIsMsgOpen(false); }} className="w-full text-left p-3 border-b border-white/10 hover:bg-white/10 cursor-pointer transition-colors flex gap-3 items-center focus:outline-none focus:ring-2 focus:ring-inset focus:ring-blue-400">
-                              <div className="w-8 h-8 rounded-full bg-blue-500/20 border border-blue-500/30 flex items-center justify-center text-blue-400 font-bold text-xs flex-shrink-0">
-                                {m.sender ? m.sender.charAt(0) : 'T'}
-                              </div>
-                              <div className="flex-1 min-w-0">
-                                <p className="text-xs font-bold text-white truncate">{m.sender}</p>
-                                <p className="text-xs truncate mt-0.5 text-white/70">{m.text}</p>
-                              </div>
-                              <span className="text-[9px] text-white/60">{m.time}</span>
-                            </button>
-                          ))
-                        )}
-                      </div>
-                      <div className="p-2 border-t border-white/10 text-center">
-                        <button onClick={() => { setActiveTab('clinical-logs'); setIsMsgOpen(false); }} className="text-xs font-bold text-blue-400 hover:text-blue-300 cursor-pointer">Open Clinical Workspace</button>
-                      </div>
-                    </div>
-                  )}
-                </div>
+                {canOpen('team-messaging') && <button aria-label="Open team messages"
+                  onClick={() => { setIsMsgOpen(false); setActiveTab('team-messaging'); }}>
+                  <Mail className="w-5 h-5 text-white/80" />
+                </button>}
 
                 <div className="relative mr-2 px-3 py-1.5 bg-white/10 border border-white/10 rounded-[10px] text-xs font-bold text-white flex items-center gap-1.5 select-none">
                   <Shield className="w-3.5 h-3.5 text-blue-400" />
@@ -678,7 +656,7 @@ export default function Dashboard() {
                     } else {
                       document.documentElement.classList.remove('dark');
                     }
-                    // Save to backend
+                    if (!canOpen('settings-general')) return;
                     try {
                       await fetchWithAuth(`${process.env.NEXT_PUBLIC_BACKEND_URL}/api/v1/settings`, {
                         method: 'POST',
@@ -736,12 +714,12 @@ export default function Dashboard() {
                       >
                         <User className="w-4 h-4 text-blue-400" /> Profile Details
                       </button>
-                      <button
+                      {canOpen('settings-general') && <button
                         onClick={() => { setActiveTab('settings-general'); setIsProfileOpen(false); }}
                         className="w-full flex items-center gap-2.5 px-3 py-2.5 text-xs font-bold text-white/80 hover:text-white hover:bg-white/10 rounded-[12px] transition-all cursor-pointer"
                       >
                         <Settings className="w-4 h-4 text-purple-400" /> Account Settings
-                      </button>
+                      </button>}
                     </div>
                     <div className="mt-1 pt-1 border-t border-white/10">
                       <button
@@ -762,6 +740,15 @@ export default function Dashboard() {
 
           <div className="flex-1 overflow-auto px-8 pb-8 pt-2 relative z-10 custom-scrollbar">
 
+            {clinicDirectory && ['dashboard', 'patient-flow', 'clinical-logs', 'schedule', 'intelligence'].includes(activeTab) &&
+              <label className="flex items-center gap-3 text-sm mb-3">Clinical workspace clinic
+                <select value={scopeClinic} onChange={e => {
+                  sessionStorage.setItem('clinical-clinic:' + uid, e.target.value); setScopeClinic(e.target.value);
+                }}>
+                  <option value="">Select clinic</option>
+                  {clinicOptions.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}
+                </select>
+              </label>}
             {finance.select_tenant && ['dashboard', 'revenue-reports', 'settings-billing'].includes(activeTab) && (
               <label className="flex items-center gap-3 text-sm">Financial organization
                 <select value={financeOrg} onChange={e => { setFinanceOrg(e.target.value); setActivePlan(''); }}>
@@ -770,6 +757,7 @@ export default function Dashboard() {
                 </select>
               </label>
             )}
+            {activeTab === 'denied' && <AccessDeniedView onReturn={() => canOpen('dashboard') ? setActiveTab('dashboard') : signOut().then(() => router.replace('/'))} />}
             {activeTab === 'dashboard' && (
               <div className="max-w-[1600px] mx-auto space-y-6 animate-in fade-in duration-500">
                 {/* Hero */}
@@ -846,7 +834,7 @@ export default function Dashboard() {
 
                 {/* Stats Row */}
                 <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-6">
-                  <StatCard 
+                  {canOpen('signals') && <StatCard
                     title="Active Signals" 
                     value={stats.activeSignals === 'Unavailable' ? 'Unavailable' : stats.activeSignals.toLocaleString()} 
                     {...serverTrend('active_signals')}  
@@ -856,8 +844,8 @@ export default function Dashboard() {
                     color="blue" 
                     icon={Activity} 
                     onClick={() => setActiveTab('intelligence')} 
-                  />
-                  <StatCard 
+                  />}
+                  {canOpen('patient-flow') && <StatCard
                     title="Patient Flow" 
                     value={stats.patientFlow === 'Unavailable' ? 'Unavailable' : stats.patientFlow.toString()} 
                     sparkData={cardTrend('patient_flow').sparkData}
@@ -867,8 +855,8 @@ export default function Dashboard() {
                     color="green" 
                     icon={Users} 
                     onClick={() => setActiveTab('patient-flow')} 
-                  />
-                  <StatCard 
+                  />}
+                  {canOpen('signals') && <StatCard
                     title="Critical Events" 
                     value={stats.criticalEvents === 'Unavailable' ? 'Unavailable' : stats.criticalEvents.toString()} 
                     sparkData={cardTrend('critical').sparkData}
@@ -878,8 +866,8 @@ export default function Dashboard() {
                     color="red" 
                     icon={AlertTriangle} 
                     onClick={() => setActiveTab('clinical-logs')} 
-                  />
-                  <StatCard 
+                  />}
+                  {canOpen('signals') && <StatCard
                     title="Actions Taken" 
                     value={stats.actionsTaken === 'Unavailable' ? 'Unavailable' : stats.actionsTaken.toString()} 
                     sparkData={cardTrend('decisions').sparkData}
@@ -889,12 +877,12 @@ export default function Dashboard() {
                     color="purple" 
                     icon={CheckCircle2} 
                     onClick={() => setActiveTab('intelligence')} 
-                  />
+                  />}
                 </div>
 
                 {/* Main Middle Row */}
                 <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-                  <SignalFeed setActiveTab={setActiveTab} onSignalSelect={(id) => { setReturnTab('dashboard'); setActiveSignalId(id); setActiveTab('signals-detail'); }} />
+                  {signalsAllowed && <SignalFeed setActiveTab={setActiveTab} onSignalSelect={(id) => { setReturnTab('dashboard'); setActiveSignalId(id); setActiveTab('signals-detail'); }} />}
                   {finance.report_view && financeReady && <RevenueImpact key={financeOrg} financeOrg={financeOrg} setActiveTab={setActiveTab} />}
                 </div>
 
@@ -953,7 +941,7 @@ export default function Dashboard() {
                     </div>
                   </div>
                   {/* Critical Alerts */}
-                  <div className="bg-gradient-to-br from-[#2E1055] to-[#120524] rounded-[24px] border border-white/10 p-6 shadow-[0_20px_50px_rgba(46,16,85,0.3)] card-hover text-white">
+                  {signalsAllowed && <div className="bg-gradient-to-br from-[#2E1055] to-[#120524] rounded-[24px] border border-white/10 p-6 shadow-[0_20px_50px_rgba(46,16,85,0.3)] card-hover text-white">
                     <div className="flex items-center justify-between mb-6">
                       <h3 className="text-base font-bold text-white flex items-center gap-2">
                         <AlertTriangle className="w-5 h-5 text-[#EF4444]" /> Critical Event Alerts
@@ -987,7 +975,7 @@ export default function Dashboard() {
                         </div>
                       )}
                     </div>
-                  </div>
+                  </div>}
 
                   {/* Clinical Reminders */}
                   <div className="bg-gradient-to-br from-[#2E1055] to-[#120524] rounded-[24px] border border-white/10 p-6 shadow-[0_20px_50px_rgba(46,16,85,0.3)] card-hover text-white">
@@ -1142,20 +1130,20 @@ export default function Dashboard() {
                 </div>
               </div>
             )}
-            {activeTab === 'intelligence' && (['practice_manager', 'staff', 'ops_manager'].includes(userRole) ? <AccessDeniedView onReturn={() => setActiveTab('dashboard')} /> : <IntelligenceView onExecute={(id) => { setReturnTab('intelligence'); setActiveSignalId(id); setActiveTab('signals-detail'); }} />)}
-            {activeTab === 'signals' && (['practice_manager', 'staff', 'ops_manager'].includes(userRole) ? <AccessDeniedView onReturn={() => setActiveTab('dashboard')} /> : <SignalFeed setActiveTab={setActiveTab} onSignalSelect={(id) => { setReturnTab('signals'); setActiveSignalId(id); setActiveTab('signals-detail'); }} />)}
-            {activeTab === 'signals-detail' && (['practice_manager', 'staff', 'ops_manager'].includes(userRole) ? <AccessDeniedView onReturn={() => setActiveTab('dashboard')} /> : <SignalsDetailView initialSignalId={activeSignalId} onClose={() => { setActiveSignalId(null); setActiveTab(returnTab || 'intelligence'); }} />)}
-            {activeTab === 'connectors' && (['practice_manager', 'staff', 'ops_manager'].includes(userRole) ? <AccessDeniedView onReturn={() => setActiveTab('dashboard')} /> : <ConnectorsView />)}
-            {activeTab === 'patient-flow' && <PatientFlowView />}
-            {activeTab === 'schedule' && <ScheduleOptimizerView />}
-            {activeTab === 'clinical-logs' && <ClinicalLogsView />}
+            {activeTab === 'intelligence' && <IntelligenceView key={scopeClinic} canViewDiagnostics={can('health.readiness_gate')} onExecute={(id) => { setReturnTab('intelligence'); setActiveSignalId(id); setActiveTab('signals-detail'); }} />}
+            {activeTab === 'signals' && <SignalFeed setActiveTab={setActiveTab} onSignalSelect={(id) => { setReturnTab('signals'); setActiveSignalId(id); setActiveTab('signals-detail'); }} />}
+            {activeTab === 'signals-detail' && <SignalsDetailView initialSignalId={activeSignalId} onClose={() => { setActiveSignalId(null); setActiveTab(returnTab || 'intelligence'); }} />}
+            {activeTab === 'connectors' && <ConnectorsView />}
+            {activeTab === 'patient-flow' && scopeClinic && (can('patient_flow.post_visit_status') ? <PatientFlowView key={scopeClinic} canScan={can('insurance.simulate_ocr_scan')} canVerify={can('insurance.verify_patient_eligibility')} canSetupRooms={can('patient_flow.post_room')} canRemoveRooms={can('patient_flow.delete_room')} /> : <VisitAuditView key={scopeClinic} clinic={scopeClinic} />)}
+            {activeTab === 'schedule' && scopeClinic && <ScheduleOptimizerView key={scopeClinic} />}
+            {activeTab === 'clinical-logs' && scopeClinic && <ClinicalLogsView key={scopeClinic} canExport={can('encounters.export_encounters')} canSeed={can('encounters.trigger_seed_dubai') && scopeClinic === 'DXB-CLINIC-01'} />}
             {activeTab === 'revenue-reports' && (!finance.report_view ? <AccessDeniedView onReturn={() => setActiveTab('dashboard')} /> : financeReady && <RevenueReportsView key={financeOrg} financeOrg={financeOrg} canExport={finance.report_export} />)}
-            {activeTab === 'team-messaging' && <TeamMessagingView currentUser={currentUser} activeContact={activeContact} onContactSelect={setActiveContact} />}
-            {activeTab === 'audit-logs' && (['practice_manager', 'staff', 'ops_manager'].includes(userRole) ? <AccessDeniedView onReturn={() => setActiveTab('dashboard')} /> : <AuditLogsView />)}
+            {activeTab === 'team-messaging' && <TeamMessagingView canAnnounce={can('clinic_chat.announce')} />}
+            {activeTab === 'audit-logs' && <AuditLogsView />}
             {(activeTab === 'settings' || activeTab.startsWith('settings-')) && (
-              (activeTab === 'settings-billing' && !finance.billing_view) || (['practice_manager', 'staff', 'ops_manager'].includes(userRole) && ['settings-integrations', 'settings-clinics', 'settings-billing', 'settings-security', 'settings-team', 'settings-general'].includes(activeTab))
+              (activeTab === 'settings-billing' && !finance.billing_view)
                 ? <AccessDeniedView onReturn={() => setActiveTab('dashboard')} /> 
-                : (activeTab !== 'settings-billing' || financeReady) && <SettingsView
+                : (activeTab !== 'settings-billing' || financeReady) && <SettingsView canPerform={can} actorId={String(uid)} canOpenTab={canOpen} canCreateClinic={can('clinics.create_clinic')} canChangeClinicStatus={can('clinics.set_clinic_status')}
                     key={financeOrg} financeOrg={financeOrg} billingView={finance.billing_view && financeReady} billingManage={finance.billing_manage} onBillingPlan={setActivePlan}
                     activeMenuProp={activeTab === 'settings' || activeTab === 'settings-general' ? 'general' : activeTab === 'settings-ai' ? 'ai' : activeTab === 'settings-team' ? 'team' : activeTab === 'settings-notifications' ? 'notifications' : activeTab === 'settings-integrations' ? 'integrations' : activeTab === 'settings-billing' ? 'billing' : activeTab === 'settings-security' ? 'security' : activeTab === 'settings-clinics' ? 'settings-clinics' : 'general'}
                     onTabChange={(tabKey) => setActiveTab(tabKey)}
@@ -1184,89 +1172,6 @@ export default function Dashboard() {
         </main>
       </div>
 
-      {/* Interactive Secure Messenger Modal */}
-      {activeChat && (
-        <div className="fixed inset-0 z-[100] flex items-center justify-center bg-[#111827]/40 backdrop-blur-sm animate-in fade-in">
-          <div className="bg-white/5 border border-white/10 rounded-[28px] w-full max-w-md premium-shadow overflow-hidden flex flex-col h-[500px] animate-in zoom-in-95 duration-300">
-            {/* Header */}
-            <div className="px-6 py-4 bg-[#F8FAFC] border-b border-[#E8EDF5] flex items-center justify-between">
-              <div className="flex items-center gap-3">
-                <div className="w-9 h-9 rounded-full bg-gradient-to-br from-[#2563EB] to-[#1D4ED8] flex items-center justify-center text-white font-extrabold text-sm shadow-sm">
-                  {activeChat.charAt(0)}
-                </div>
-                <div>
-                  <h4 className="text-sm font-bold text-white">{activeChat}</h4>
-                  <span className="text-[10px] text-emerald-600 font-extrabold uppercase tracking-wider flex items-center gap-1">
-                    <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse"></span> Online • Platform Secure
-                  </span>
-                </div>
-              </div>
-              <button 
-                onClick={() => setActiveChat(null)} 
-                className="w-8 h-8 rounded-full hover:bg-slate-200/50 flex items-center justify-center transition-colors cursor-pointer text-slate-500 hover:text-slate-900"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-
-            {/* Message Area */}
-            <div className="flex-1 p-6 overflow-y-auto space-y-4 bg-slate-50/50 custom-scrollbar">
-              {chatMessages.map((msg, i) => (
-                <div key={i} className={`flex flex-col ${msg.isMe ? 'items-end' : 'items-start'}`}>
-                  <span className="text-[9px] text-[#9CA3AF] font-bold mb-1 px-1">{msg.sender} • {msg.time}</span>
-                  <div className={`px-4 py-2.5 rounded-[18px] max-w-[85%] text-xs font-semibold leading-relaxed shadow-sm ${msg.isMe ? 'bg-[#2563EB] text-white rounded-tr-none' : 'bg-white/5 text-white border border-[#E8EDF5] rounded-tl-none'}`}>
-                    {msg.text}
-                  </div>
-                </div>
-              ))}
-            </div>
-
-            {/* Input Footer */}
-            <form 
-              onSubmit={(e) => {
-                e.preventDefault();
-                if (!newMessageText.trim()) return;
-                const newMsg = {
-                  sender: 'Me',
-                  text: newMessageText,
-                  time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-                  isMe: true
-                };
-                setChatMessages([...chatMessages, newMsg]);
-                setNewMessageText('');
-                
-                // Simulate quick response from the recipient
-                setTimeout(() => {
-                  setChatMessages(prev => [
-                    ...prev,
-                    {
-                      sender: activeChat,
-                      text: `Thanks for the update. Let's touch base on the pipeline sync later!`,
-                      time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-                      isMe: false
-                    }
-                  ]);
-                }, 1500);
-              }}
-              className="p-4 border-t border-[#E8EDF5] bg-white/5 flex gap-2 items-center"
-            >
-              <input 
-                type="text" 
-                placeholder="Type your secure message..." 
-                value={newMessageText}
-                onChange={(e) => setNewMessageText(e.target.value)}
-                className="flex-1 bg-slate-50 border border-[#E8EDF5] rounded-2xl px-4 py-2 text-xs font-semibold outline-none focus:border-[#2563EB] transition-colors"
-              />
-              <button 
-                type="submit" 
-                className="bg-[#2563EB] hover:bg-blue-700 text-white font-bold text-xs px-4 py-2 rounded-2xl transition-all shadow-sm active:scale-95 cursor-pointer"
-              >
-                Send
-              </button>
-            </form>
-          </div>
-        </div>
-      )}
       {mounted && toast && createPortal(
         <div className="fixed bottom-6 right-6 z-[9999] bg-[#111827] text-white border border-[#374151] rounded-[20px] py-4 px-6 premium-shadow flex items-center gap-3 animate-in slide-in-from-bottom-5 duration-300">
           <div className="w-8 h-8 rounded-full bg-emerald-500/20 border border-emerald-500/30 flex items-center justify-center text-emerald-400">

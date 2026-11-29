@@ -305,6 +305,8 @@ class OperationalActionRecord:
     # SESR-008: Journey identity
     journey_id: Optional[str] = None
     intent_hash: Optional[str] = None
+    org_id: Optional[str] = None
+    clinic_id: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -848,6 +850,7 @@ class GovernanceRegistry:
                 parameters_json=json.dumps(action.parameters),
                 created_at=action.created_at.isoformat(),
                 execute_by=action.execute_by.isoformat() if action.execute_by else None,
+                org_id=action.org_id, clinic_id=action.clinic_id,
                 intent_hash=action.intent_hash
             ))
             db.commit()

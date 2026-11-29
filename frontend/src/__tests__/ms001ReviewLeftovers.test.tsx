@@ -68,7 +68,7 @@ describe('MS-001 review leftovers', () => {
     });
     const toasts: string[] = [];
     window.addEventListener('show-sentinel-toast', (e: Event) => toasts.push((e as CustomEvent).detail.message));
-    render(<ClinicalLogsView />);
+    render(<ClinicalLogsView canSeed />);
     const button = await screen.findByRole('button', { name: 'Load UAE Clinic Dataset' });
     expect(document.body.textContent).not.toContain('789');
     await act(async () => { fireEvent.click(button); });

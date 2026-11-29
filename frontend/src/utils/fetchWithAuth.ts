@@ -40,6 +40,16 @@ export const fetchWithAuth = async (url: string | URL, options: RequestInit = {}
   const parsedUrl = new URL(resolvedUrl.toString(), window.location.origin);
   const isApprovedOrigin = parsedUrl.origin === window.location.origin || (API && parsedUrl.origin === new URL(API).origin);
 
+  const clinicalPath = /^\/api\/v1\/(patient-flow|patients|insurance|severity)(\/|$)/.test(parsedUrl.pathname)
+    || (/^\/api\/v1\/encounters(\/|$)/.test(parsedUrl.pathname)
+      && !/\/(revenue-overview|export|seed-dubai)(\/|$)/.test(parsedUrl.pathname));
+  if (isApprovedOrigin && clinicalPath && !parsedUrl.searchParams.has('clinic_id') && !parsedUrl.searchParams.has('org_id')) {
+    try {
+      const identity = JSON.parse(authStorage().getItem('user') || '{}');
+      const selected = identity.id && sessionStorage.getItem('clinical-clinic:' + identity.id);
+      if (selected) { parsedUrl.searchParams.set('clinic_id', selected); resolvedUrl = parsedUrl.toString(); }
+    } catch { /* The server requires a valid scope on every protected operation. */ }
+  }
   const headers = new Headers(options.headers || {});
   
   // F-30: Never forward bearer tokens to unapproved origins

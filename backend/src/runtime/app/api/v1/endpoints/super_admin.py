@@ -1,16 +1,17 @@
+from app.api.permissions import PermissionRouter
 from app.models.audit import AuditLogModel
 from app.models.user import User, UserRole, ROLE_LABELS, canonical_role
-from app.api.deps import RoleChecker
-from fastapi import APIRouter, Depends, HTTPException
+from app.api.deps import RoleChecker, get_current_user
+from fastapi import Depends, HTTPException
+from sqlalchemy import func
 from sqlalchemy.orm import Session
-from typing import List, Dict, Any
+from typing import Any, Dict, List, Optional
 from datetime import datetime
 
 from app.db.database import get_db
-from app.models.user import User  # noqa
 from app.models.encounter import EncounterModel
 
-router = APIRouter()
+router = PermissionRouter()
 
 
 def require_super_admin(email: str, db: Session):
@@ -25,7 +26,7 @@ def require_super_admin(email: str, db: Session):
 
 
 @router.get("/stats")
-def get_platform_stats(db: Session = Depends(get_db)):
+def get_platform_stats(org_id: Optional[str] = None, db: Session = Depends(get_db), actor: User = Depends(get_current_user)):
     """
     Platform-wide statistics for the Platform Administrator, counted from the database.
     """
@@ -33,10 +34,18 @@ def get_platform_stats(db: Session = Depends(get_db)):
     from app.models.organization import OrganizationModel
     from app.core.access import CLINIC_BOUND
     users = db.query(User).filter(User.role != UserRole.SYSTEM_ADMINISTRATOR.value).all()
-    encounters = db.query(EncounterModel.billing_status, EncounterModel.copay).all()
-
-    paid = [c for s, c in encounters if s == "Paid"]
-    platform_revenue = sum(c or 0 for c in paid)
+    counts = dict(db.query(EncounterModel.billing_status, func.count(EncounterModel.id))
+                  .group_by(EncounterModel.billing_status).all())
+    platform_revenue = None
+    if org_id:
+        from app.api.permissions import effective_permissions
+        if "financial_reports.get_owner_summary" not in effective_permissions(db, actor):
+            raise HTTPException(403, "Access denied")
+        if not db.get(OrganizationModel, org_id):
+            raise HTTPException(404, "Organization not found")
+        scoped_paid = db.query(EncounterModel.copay).join(ClinicModel, ClinicModel.id == EncounterModel.clinic_id).filter(
+            ClinicModel.org_id == org_id, EncounterModel.billing_status == "Paid")
+        platform_revenue = sum(amount or 0 for amount, in scoped_paid)
     orgs = db.query(OrganizationModel).all()
     return {
         "total_organizations": len(orgs),
@@ -45,14 +54,14 @@ def get_platform_stats(db: Session = Depends(get_db)):
         "total_clinics": db.query(ClinicModel).count(),
         "active_clinics": db.query(ClinicModel).filter(ClinicModel.status == "Active").count(),
         "total_doctors": len([u for u in users if canonical_role(u.role) in CLINIC_BOUND]),
-        "total_patients": len(encounters),
+        "total_patients": sum(counts.values()),
         "active_users": len([u for u in users if u.is_active]),
         "pending_invitations": len([u for u in users if not u.is_active and not u.hashed_password]),
-        "paid_claims": len(paid),
-        "pending_claims": len([1 for s, _ in encounters if s == "Pending"]),
-        "denied_claims": len([1 for s, _ in encounters if s == "Claim Denied"]),
-        "platform_revenue": round(platform_revenue, 2),
-        "platform_revenue_formatted": f"${platform_revenue:,.2f}",
+        "paid_claims": counts.get("Paid", 0),
+        "pending_claims": counts.get("Pending", 0),
+        "denied_claims": counts.get("Claim Denied", 0),
+        "platform_revenue": round(platform_revenue, 2) if platform_revenue is not None else None,
+        "platform_revenue_formatted": f"${platform_revenue:,.2f}" if platform_revenue is not None else None,
         # No usage meter is connected; the screen says so instead of showing an estimate.
         "ai_token_usage_today": "Not measured",
         "generated_at": datetime.utcnow().isoformat() + "Z"
@@ -178,11 +187,11 @@ def invite_clinic_user(payload: Dict[str, Any], db: Session = Depends(get_db),
 
 
 @router.get("/encounters/summary")
-def get_all_encounters_summary(db: Session = Depends(get_db)) -> List[Dict[str, Any]]:
+def get_all_encounters_summary(clinic_id: str, db: Session = Depends(get_db)) -> List[Dict[str, Any]]:
     """
     Summary of all patient encounters across the platform.
     """
-    encounters = db.query(EncounterModel).all()
+    encounters = db.query(EncounterModel).filter_by(clinic_id=clinic_id).all()
     return [
         {
             "id": e.id,

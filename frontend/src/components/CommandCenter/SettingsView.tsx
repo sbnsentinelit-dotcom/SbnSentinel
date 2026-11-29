@@ -15,10 +15,15 @@ interface SettingsViewProps {
   onBillingPlan?: (plan: string) => void;
   onSaveSettings?: (data: any) => void;
   activeMenuProp?: string;
+  canCreateClinic?: boolean;
+  canChangeClinicStatus?: boolean;
+  actorId?: string;
+  canPerform?: (operation: string) => boolean;
+  canOpenTab?: (tab: string) => boolean;
   onTabChange?: (tabKey: string) => void;
 }
 
-export const SettingsView: React.FC<SettingsViewProps> = ({ onSaveSettings, activeMenuProp = 'general', onTabChange, billingView = false, billingManage = false, financeOrg = '', onBillingPlan }) => {
+export const SettingsView: React.FC<SettingsViewProps> = ({ actorId, canPerform, canCreateClinic, canChangeClinicStatus, canOpenTab, onSaveSettings, activeMenuProp = 'general', onTabChange, billingView = false, billingManage = false, financeOrg = '', onBillingPlan }) => {
   const [localActiveMenu, setLocalActiveMenu] = useState(activeMenuProp);
   const [toast, setToast] = useState<{ message: string; type: 'success' | 'error' } | null>(null);
   const [mounted, setMounted] = useState(false);
@@ -202,7 +207,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onSaveSettings, acti
       const roles = await rolesRes.json();
       setAssignableRoles(roles);
       if (roles.length && !roles.some((r: any) => r.role === inviteRole)) setInviteRole(roles[roles.length - 1].role);
-    } catch { /* the role list follows the caller's permissions */ }
+    } catch { setAssignableRoles([]); }
     fetchClinics();
   };
 
@@ -591,12 +596,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onSaveSettings, acti
                 <h3 className="text-xl font-bold text-white mb-1">Clinics & Facilities</h3>
                 <p className="text-sm text-white/50">Manage your organization's physical clinic locations.</p>
               </div>
-              <button 
+              {canCreateClinic && <button
                 onClick={() => setShowAddClinicModal(true)}
                 className="bg-[#2563EB] hover:bg-[#1D4ED8] text-white px-5 py-2.5 rounded-[12px] text-sm font-bold transition-colors flex items-center gap-2"
               >
                 <Plus className="w-4 h-4" /> Add Clinic
-              </button>
+              </button>}
             </div>
 
             <div className="bg-white/5 border border-white/10 rounded-[24px] overflow-x-auto">
@@ -635,9 +640,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onSaveSettings, acti
                       </td>
                       <td className="py-4 px-6 text-right whitespace-nowrap">
                         <button onClick={() => openEditClinic(clinic)} className="text-[11px] font-bold text-[#2563EB] hover:text-white transition-colors bg-[#2563EB]/10 px-3 py-1.5 rounded-lg">Edit</button>
-                        <button onClick={() => handleClinicStatus(clinic)} className="ml-2 text-[11px] font-bold text-white/70 hover:text-white transition-colors bg-white/10 px-3 py-1.5 rounded-lg">
+                        {canChangeClinicStatus && <button onClick={() => handleClinicStatus(clinic)} className="ml-2 text-[11px] font-bold text-white/70 hover:text-white transition-colors bg-white/10 px-3 py-1.5 rounded-lg">
                           {clinic.status === 'Active' ? 'Deactivate' : 'Activate'}
-                        </button>
+                        </button>}
                       </td>
                     </tr>
                   ))}
@@ -690,7 +695,7 @@ document.body
           </h2>
           <p className="text-sm text-white/70 font-medium">Manage your system configurations and preferences.</p>
         </div>
-        {(localActiveMenu !== 'billing' || billingManage) && <button
+        {(localActiveMenu === 'notifications' || canOpenTab?.('settings-general')) && (localActiveMenu !== 'billing' || billingManage) && <button
           disabled={localActiveMenu === 'billing'}
           title={localActiveMenu === 'billing' ? 'Plan and card changes are saved by their own controls.' : undefined}
           onClick={handleSaveChanges}
@@ -711,7 +716,7 @@ document.body
             { id: 'notifications', label: 'Notifications', icon: Bell },
             { id: 'security', label: 'Security & Compliance', icon: Shield },
             { id: 'billing', label: 'Billing & Plans', icon: CreditCard },
-          ].filter(tab => tab.id !== 'billing' || billingView).map((tab) => {
+          ].filter(tab => (!canOpenTab || canOpenTab('settings-' + tab.id)) && (tab.id !== 'billing' || billingView)).map((tab) => {
             const Icon = tab.icon;
             const isActive = localActiveMenu === tab.id || (tab.id === 'clinics' && localActiveMenu === 'settings-clinics');
             return (
@@ -869,6 +874,7 @@ document.body
                     <p className="text-sm text-white/70 font-medium">Manage clinical staff members, physicians, and billing agents access permissions.</p>
                   </div>
                   <button 
+                    disabled={!assignableRoles.length || !canPerform?.('settings.invite_team_member')}
                     onClick={() => setShowInviteModal(true)}
                     className="flex items-center gap-1.5 bg-[var(--color-surface-raised)] hover:bg-[var(--color-surface)] text-white font-bold text-xs px-4 py-2.5 rounded-[10px] transition-transform active:scale-95 cursor-pointer"
                   >
@@ -923,7 +929,8 @@ document.body
                           </td>
                           <td className="py-3.5 px-4 text-right">
                             <div className="flex flex-wrap items-center justify-end gap-2">
-                            {assignableRoles.length > 0 && (
+                            {(member.role === 'Unassigned' || assignableRoles.some(r => r.role === member.role)) && <>
+                            {member.id !== actorId && canPerform?.('settings.update_team_member') && (
                               <select
                                 aria-label={`Role of ${member.name}`}
                                 value={member.role}
@@ -949,7 +956,7 @@ document.body
                                 <option value="Unassigned" className="bg-[var(--color-surface)]">Remove role</option>
                               </select>
                             )}
-                            <button
+                            {canPerform?.(member.status === 'Pending' ? 'settings.resend_invitation' : 'settings.admin_reset_password') && <button
                               onClick={async () => {
                                 const pending = member.status === 'Pending';
                                 try {
@@ -965,8 +972,8 @@ document.body
                               className="text-[10px] font-bold text-[#60A5FA] hover:text-white transition-colors cursor-pointer"
                             >
                               {member.status === 'Pending' ? 'Resend Invite' : 'Send Reset Link'}
-                            </button>
-                            <button
+                            </button>}
+                            {member.id !== actorId && member.status !== 'Inactive' && canPerform?.('settings.revoke_team_member') && <button
                               onClick={async () => {
                                 try {
                                   await fetchWithAuth(`${process.env.NEXT_PUBLIC_BACKEND_URL}/api/v1/settings/team/${member.id}`, { method: 'DELETE' });
@@ -979,7 +986,8 @@ document.body
                               className="text-[10px] font-bold text-rose-500 hover:text-rose-700 transition-colors cursor-pointer"
                             >
                               Revoke Access
-                            </button>
+                            </button>}
+                            </>}
                             </div>
                           </td>
                         </tr>
@@ -1783,12 +1791,7 @@ document.body
                   onChange={(e) => setInviteRole(e.target.value)}
                   className="w-full bg-white/5 border border-white/10 rounded-[16px] px-3 py-2.5 text-sm font-bold text-white outline-none focus:border-[var(--color-surface-raised)] focus:ring-1 focus:ring-[var(--color-surface-raised)] transition-all cursor-pointer"
                 >
-                  {(assignableRoles.length ? assignableRoles : [
-                    { role: 'Clinic Administrator', label: 'Clinic Administrator' },
-                    { role: 'Operations Manager', label: 'Operations Manager' },
-                    { role: 'Practice Manager', label: 'Practice Manager' },
-                    { role: 'Staff User', label: 'Staff User' }
-                  ]).map(r => (
+                  {assignableRoles.map(r => (
                     <option key={r.role} value={r.role} className="bg-[var(--color-surface)] text-white">{r.label}</option>
                   ))}
                 </select>

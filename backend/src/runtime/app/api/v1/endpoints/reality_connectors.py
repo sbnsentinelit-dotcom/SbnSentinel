@@ -1,4 +1,5 @@
-from fastapi import APIRouter, HTTPException, Depends, status
+from app.api.permissions import PermissionRouter
+from fastapi import HTTPException, Depends, status
 from sqlalchemy.orm import Session
 from typing import List, Dict, Any, Optional
 from datetime import datetime, timedelta
@@ -20,7 +21,7 @@ from app.integrations.core.source_authority import (
 )
 
 
-router = APIRouter()
+router = PermissionRouter()
 
 
 def seed_default_connectors(db: Session):

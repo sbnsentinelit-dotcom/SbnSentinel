@@ -1,4 +1,5 @@
-from fastapi import APIRouter, Depends
+from app.api.permissions import PermissionRouter
+from fastapi import Depends
 from sqlalchemy.orm import Session
 from sqlalchemy import text
 from typing import Dict, Any
@@ -11,7 +12,7 @@ import logging
 
 logger = logging.getLogger(__name__)
 
-router = APIRouter()
+router = PermissionRouter()
 
 # Dependency
 
@@ -75,6 +76,15 @@ def verify_health(
         health_status["status"] = "Degraded"
 
     return health_status
+
+
+@router.get("/session-ready")
+def session_ready(db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    try:
+        result = readiness_gate(db, current_user)
+    except HTTPException as exc:
+        raise HTTPException(exc.status_code, {"ready": False}) from exc
+    return {"ready": result["ready"]}
 
 
 @router.get("/ready", summary="Readiness Gate")

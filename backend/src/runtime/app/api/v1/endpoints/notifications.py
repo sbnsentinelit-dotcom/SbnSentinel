@@ -3,7 +3,8 @@ user. Two users see the same alert; when one marks it read, only that user's sta
 from datetime import datetime
 from typing import Optional
 
-from fastapi import APIRouter, Depends, HTTPException
+from app.api.permissions import PermissionRouter
+from fastapi import Depends, HTTPException
 from pydantic import BaseModel, Field
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -15,7 +16,7 @@ from app.models.identity import NotificationReadModel, UserNotificationPreferenc
 from app.models.signal import SignalModel
 from app.models.user import User
 
-router = APIRouter()
+router = PermissionRouter()
 
 
 def _scoped(db: Session, user: User):
@@ -66,7 +67,7 @@ def inbox(status: str = "all", risk_level: Optional[str] = None, type: Optional[
     return {
         "unread_count": total_unread,
         "items": [{
-            "id": s.id, "source": s.source, "type": s.type, "message": s.message, "risk_level": s.risk_level,
+            "id": s.id, "source": s.source, "type": s.type, "message": (s.type if current_user.role == "Read-Only Auditor" else s.message), "risk_level": s.risk_level,
             "timestamp": _iso(s.timestamp), "clinic_id": s.clinic_id,
             "read": s.id in reads, "read_at": _iso(reads.get(s.id)),
         } for s in rows],

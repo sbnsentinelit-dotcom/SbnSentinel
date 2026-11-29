@@ -15,7 +15,8 @@ Nothing is inferred or fabricated. Missing = UNKNOWN / NOT_PRESENT.
 
 import logging
 from typing import Any, Optional
-from fastapi import APIRouter, Depends
+from app.api.permissions import PermissionRouter
+from fastapi import Depends
 from sqlalchemy.orm import Session
 from app.api.deps import get_current_user, get_db
 from app.models.governance_storage import (
@@ -33,7 +34,7 @@ from app.services.governance_registry import (
 )
 
 logger = logging.getLogger(__name__)
-router = APIRouter()
+router = PermissionRouter()
 
 
 # ---------------------------------------------------------------------------
@@ -207,6 +208,18 @@ async def get_action_lifecycle(
     if not decision_row:
         return unavailable
 
+    from app.api.case_scope import recommendation_clinic
+    from app.api.permissions import effective_permissions
+    from app.models.user import UserRole
+    rec = db.get(RecommendationModel, decision_row.recommendation_id)
+    if not rec:
+        return unavailable
+    owner = recommendation_clinic(db, current_user, rec)
+    grants = effective_permissions(db, current_user)
+    if current_user.role == UserRole.READ_ONLY_AUDITOR.value:
+        return {"object_ref": unavailable["object_ref"], "decision": {"status": decision_row.status},
+                "actions": [], "can_create": False, "technical_state": "available"}
+
     # Step 2: Only APPROVED decisions can authorize Actions (D6 invariant)
     # We still return the full DTO — UI decides what to do with non-APPROVED state.
     decision_type = decision_row.decision_type or "UNKNOWN"
@@ -222,7 +235,13 @@ async def get_action_lifecycle(
         .all()
     )
 
-    actions_dtos = [_build_action_dto(a, db) for a in action_rows]
+    actions_dtos = []
+    for action in action_rows:
+        dto = _build_action_dto(action, db)
+        if ("actions.execute_operational_action" not in grants or action.clinic_id != owner.id
+                or action.org_id != owner.org_id):
+            dto.update(can_execute=False, can_retry=False)
+        actions_dtos.append(dto)
 
     # Step 4: Compute creation capability
     # can_create is ONLY true if:
@@ -260,7 +279,7 @@ async def get_action_lifecycle(
 
     available_to_create = [t for t in allowed_types if t not in existing_terminal]
 
-    can_create = is_approved and len(available_to_create) > 0 and len(permitted_targets) > 0
+    can_create = "actions.create_operational_action" in grants and is_approved and len(available_to_create) > 0 and len(permitted_targets) > 0
 
     creation = {
         "state": "ELIGIBLE" if can_create else ("NOT_APPROVED" if not is_approved else "EXHAUSTED"),

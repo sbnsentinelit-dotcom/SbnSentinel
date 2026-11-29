@@ -1,4 +1,5 @@
-from fastapi import APIRouter, Depends, HTTPException
+from app.api.permissions import PermissionRouter
+from fastapi import Depends, HTTPException
 from sqlalchemy.orm import Session
 from typing import Dict, Any
 
@@ -18,7 +19,7 @@ from app.models.evidence import EvidenceModel
 from app.models.decision_context_models import ContextEvidenceModel
 from app.services.reconstruction_engine import reconstruction_engine
 
-router = APIRouter()
+router = PermissionRouter()
 
 
 @router.get("/recommendations/{recommendation_id}")
@@ -39,6 +40,8 @@ def get_historical_recommendation(
         if not rec.intended_target_reference:
             raise HTTPException(status_code=403, detail="Missing intended target reference denies access")
         get_signal_for_actor(db, current_user, rec.intended_target_reference)
+    if current_user.role == UserRole.READ_ONLY_AUDITOR.value:
+        return {"recommendation_id": rec.recommendation_id, "status": rec.status}
     return _build_historical_lifecycle(rec, db)
 
 
@@ -56,9 +59,11 @@ def get_historical_journey(
         raise HTTPException(status_code=404, detail="No historical records found for journey")
 
     if current_user.role != UserRole.SYSTEM_ADMINISTRATOR.value:
-        if not recs[0].intended_target_reference:
-            raise HTTPException(status_code=403, detail="Missing intended target reference denies access")
-        get_signal_for_actor(db, current_user, recs[0].intended_target_reference)
+        for rec in recs:
+            get_signal_for_actor(db, current_user, rec.intended_target_reference)
+
+    if current_user.role == UserRole.READ_ONLY_AUDITOR.value:
+        return {"recommendations": [{"recommendation_id": r.recommendation_id, "status": r.status} for r in recs]}
 
     # If ambiguous (multiple recommendations), the spec says:
     # "Multiple historical recommendations + journey-only request => ambiguous, not arbitrary selection."
@@ -96,6 +101,8 @@ def get_reproduction(
             raise HTTPException(status_code=403, detail="Missing intended target reference denies access")
         get_signal_for_actor(db, current_user, rec.intended_target_reference)
 
+    if current_user.role == UserRole.READ_ONLY_AUDITOR.value:
+        return {"recommendation_id": rec.recommendation_id, "status": rec.status}
     # Call reconstruction engine
     result = reconstruction_engine.reproduce_decision(recommendation_id)
 

@@ -1,7 +1,8 @@
 import math
 from datetime import datetime
 from typing import List, Optional
-from fastapi import APIRouter, HTTPException, Depends, status, Query, Response, Request
+from app.api.permissions import PermissionRouter
+from fastapi import HTTPException, Depends, status, Query, Response, Request
 from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 from sqlalchemy import or_, func
@@ -13,7 +14,7 @@ from app.models.encounter import EncounterModel
 from app.schemas.encounter import EncounterCreate, EncounterUpdate, EncounterResponse
 from app.core.config import get_deployment_currency
 
-router = APIRouter()
+router = PermissionRouter()
 
 
 def seed_default_encounters(db: Session):
@@ -170,6 +171,9 @@ def get_encounter_summary_stats(
     """
     query = scoped_encounter_query(db, current_user, clinic_id)
     total_count = query.count()
+    from app.api.permissions import effective_permissions
+    if "financial_reports.get_owner_summary" not in effective_permissions(db, current_user):
+        return {"total_encounters": total_count}
 
     total_charges = query.with_entities(func.coalesce(func.sum(EncounterModel.billing_amount), 0.0)).scalar() or 0.0
     paid_query = query.filter(EncounterModel.billing_status == "Paid")
@@ -192,6 +196,11 @@ def authorized_clinics(db: Session, current_user: User, clinic_id: Optional[str]
     here, before search, dates, pagination or totals (MS-001 / PR #8 A1)."""
     from app.core.access import visible_clinic_ids
     ids = visible_clinic_ids(db, current_user)
+    if ids is None:
+        if not clinic_id:
+            raise HTTPException(400, "Select a clinic or organization")
+        from app.api.case_scope import selected_clinic
+        return [selected_clinic(db, current_user, clinic_id).id]
     if clinic_id:
         if ids is not None and clinic_id not in ids:
             raise HTTPException(status_code=404, detail="Clinic not found")
@@ -208,10 +217,10 @@ def scoped_encounter_query(db: Session, current_user: User, clinic_id: Optional[
     return query
 
 
-def encounter_in_scope(db: Session, current_user: User, encounter_id: str) -> EncounterModel:
+def encounter_in_scope(db: Session, current_user: User, encounter_id: str, clinic_id=None) -> EncounterModel:
     """One encounter, only when it belongs to a clinic the caller may use; otherwise 404."""
     enc = db.query(EncounterModel).filter(EncounterModel.id == encounter_id).first()
-    ids = authorized_clinics(db, current_user) if enc is not None else None
+    ids = authorized_clinics(db, current_user, clinic_id) if enc is not None else None
     if enc is None or (ids is not None and enc.clinic_id not in ids):
         raise HTTPException(status_code=404, detail="Encounter record not found")
     return enc
@@ -309,7 +318,10 @@ def get_all_encounters(
     Get clinical patient encounters with high-performance server-side pagination and facility scoping.
     """
     def selected_query():
-        query = scoped_encounter_query(db, current_user, clinic_id)
+        if org_id and current_user.role == UserRole.SYSTEM_ADMINISTRATOR.value and not clinic_id:
+            query = legacy_encounter_query(db)
+        else:
+            query = scoped_encounter_query(db, current_user, clinic_id)
         if org_id:
             from app.core.access import visible_clinic_ids
             query = query.filter(EncounterModel.clinic_id.in_(visible_clinic_ids(db, current_user, org_id)))
@@ -443,6 +455,7 @@ def create_encounter(
 @router.get("/{encounter_id}/journey")
 def get_encounter_journey(
     encounter_id: str,
+    clinic_id: Optional[str] = None,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_scoped_user)
 ):
@@ -451,7 +464,7 @@ def get_encounter_journey(
     Returns encounter stages, timestamps, patient details, MRN, provider, department, insurance with clinic scope check.
     Enforces positive facility membership, preserves recorded timestamps without dynamic generation, and defaults missing insurance to 'Unknown'.
     """
-    enc = encounter_in_scope(db, current_user, encounter_id)
+    enc = encounter_in_scope(db, current_user, encounter_id, clinic_id)
 
     # Visits with events: stages, times, status and wait come from the recorded events.
     from app.services.patient_flow_service import journey_for_visit
@@ -499,6 +512,7 @@ def get_encounter_journey(
 def update_encounter(
     encounter_id: str,
     encounter_in: EncounterUpdate,
+    clinic_id: Optional[str] = None,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_scoped_user)
 ):
@@ -518,7 +532,7 @@ def update_encounter(
         # charting (notes, diagnosis, medications) stays editable.
         raise HTTPException(status_code=403, detail="Encounter status is read-only in workbook integration profile (Report 05 §05.6)")
 
-    enc = encounter_in_scope(db, current_user, encounter_id)
+    enc = encounter_in_scope(db, current_user, encounter_id, clinic_id)
 
     # A visit's flow status comes from its events. A person reports a change through
     # POST /patient-flow/visits/{id}/status, which records it as an event with the actor.
@@ -592,6 +606,7 @@ def update_encounter(
 @router.delete("/{encounter_id}/", status_code=status.HTTP_200_OK)
 def delete_encounter(
     encounter_id: str,
+    clinic_id: Optional[str] = None,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_scoped_user)
 ):
@@ -602,7 +617,7 @@ def delete_encounter(
     if current_user.role == UserRole.READ_ONLY_AUDITOR.value:
         raise HTTPException(status_code=403, detail="Read-Only Auditor cannot delete encounters")
 
-    enc = encounter_in_scope(db, current_user, encounter_id)
+    enc = encounter_in_scope(db, current_user, encounter_id, clinic_id)
 
     db.delete(enc)
     db.commit()

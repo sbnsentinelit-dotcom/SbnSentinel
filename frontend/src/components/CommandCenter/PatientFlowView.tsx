@@ -33,7 +33,7 @@ const parseSOAPNotes = (noteStr: string) => {
 const ModalPortal: React.FC<{ children: React.ReactNode }> = ({ children }) =>
   typeof document === 'undefined' ? null : createPortal(children, document.body);
 
-export const PatientFlowView: React.FC = () => {
+export const PatientFlowView: React.FC<{ canScan?: boolean; canVerify?: boolean; canSetupRooms?: boolean; canRemoveRooms?: boolean }> = ({ canScan, canVerify, canSetupRooms, canRemoveRooms }) => {
   const stats = useSelector((state: RootState) => state.signals.stats);
   const events = useSelector((state: RootState) => state.signals.events);
 
@@ -1504,12 +1504,12 @@ export const PatientFlowView: React.FC = () => {
               <h3 className="text-base font-bold text-white flex items-center gap-2">
                 <LayoutGrid className="w-5 h-5 text-[var(--color-accent)]" /> Clinic Heat Map
               </h3>
-              <button
+              {canSetupRooms && <button
                 onClick={() => setIsAddRoomModalOpen(true)}
                 className="bg-white/10 hover:bg-white/20 border border-white/20 text-white font-bold text-xs px-3 py-1.5 rounded-[12px] transition-all hover:scale-105 active:scale-95 cursor-pointer flex items-center gap-1.5"
               >
                 + Add Room
-              </button>
+              </button>}
             </div>
             <div className="grid grid-cols-2 gap-4">
               {Object.keys(roomAssignments).map((roomName) => {
@@ -1536,7 +1536,7 @@ export const PatientFlowView: React.FC = () => {
                     onClick={() => setSelectedRoom(roomName)}
                     className={`${bgClass} border rounded-[16px] p-4 text-center cursor-pointer transition-all duration-300 transform hover:scale-[1.03] active:scale-95 premium-shadow relative group`}
                     >
-                    <button
+                    {canRemoveRooms && <button
                       onClick={async (e) => {
                         e.stopPropagation();
                         if (!confirm(`Are you sure you want to remove ${roomName}?`)) return;
@@ -1555,7 +1555,7 @@ export const PatientFlowView: React.FC = () => {
                       title="Delete Room"
                     >
                       ✕
-                    </button>
+                    </button>}
                     <p className={`text-[10px] font-extrabold ${colorClass} uppercase mb-1 tracking-wider`}>{roomName}</p>
                     <p className="text-sm font-bold text-white truncate">{stateLabel}</p>
                     {room.status === 'Occupied' && room.provider && (
@@ -1710,7 +1710,7 @@ export const PatientFlowView: React.FC = () => {
                   </h4>
                   <p className="text-xs text-white/70 mb-4">Simulate taking a snapshot of the health card. Our AI will automatically parse the parameters.</p>
 
-                  <button
+                  {canScan && <button
                     onClick={handleOCRScan}
                     disabled={isScanning}
                     className="w-full py-3 bg-[#F5F3FF] border border-[#DDD6FE] hover:bg-white/10 text-[var(--color-surface)] font-bold text-xs rounded-[16px] transition-all flex items-center justify-center gap-2 active:scale-98"
@@ -1724,7 +1724,7 @@ export const PatientFlowView: React.FC = () => {
                         <Scan className="w-4 h-4" /> Scan Card with OCR AI
                       </>
                     )}
-                  </button>
+                  </button>}
 
                   {validation !== null && (
                     <div className="mt-3 bg-[#ECFDF5] text-[var(--color-semantic-positive)] border border-emerald-500/30 px-3 py-2 rounded-[10px] text-[10px] font-extrabold flex justify-between items-center">
@@ -1791,7 +1791,7 @@ export const PatientFlowView: React.FC = () => {
                     </div>
                   </div>
 
-                  <button
+                  {canVerify && <button
                     onClick={handleVerifyEligibility}
                     disabled={isVerifying}
                     className="w-full mt-4 bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-500 hover:to-indigo-500 text-white font-extrabold py-3.5 rounded-[16px] text-xs shadow-lg transition-all hover:scale-[1.01] active:scale-98 cursor-pointer flex items-center justify-center gap-2"
@@ -1805,7 +1805,7 @@ export const PatientFlowView: React.FC = () => {
                         <ShieldCheck className="w-4 h-4" /> Verify Insurance Eligibility
                       </>
                     )}
-                  </button>
+                  </button>}
 
                   {validationError && (
                     <div className="mt-3 bg-rose-50 border border-rose-100 text-rose-600 rounded-[10px] px-3 py-2 text-xs font-bold flex items-center gap-1.5 animate-in slide-in-from-top-1">
@@ -2596,7 +2596,7 @@ export const PatientFlowView: React.FC = () => {
         );
       })()}
       {/* Custom Glassmorphism Add Room Modal */}
-      {isAddRoomModalOpen && (
+      {canSetupRooms && isAddRoomModalOpen && (
         <ModalPortal>
         <div className="fixed inset-0 z-[9999] flex items-center justify-center bg-black/60 backdrop-blur-md animate-in fade-in">
           <div className="bg-[var(--color-surface)] border border-white/20 rounded-[28px] w-full max-w-md p-6 shadow-[0_25px_60px_rgba(0,0,0,0.9)] animate-in zoom-in-95 text-white">

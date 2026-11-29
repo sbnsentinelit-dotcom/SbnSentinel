@@ -26,6 +26,7 @@ def refuse(request, db, actor, status=403, target_type=None, target_id=None):
                 break
     record(db, actor, "PERMISSION_DENIED", "Finance", target_type=target_type or "route",
            target_id=target_id or route, detail=f"{request.method} {route}")
+    request.state.denial_logged = True
     db.commit()  # All finance authorization checks run before business writes.
     raise HTTPException(status, "Not found" if status == 404 else "Access denied")
 
