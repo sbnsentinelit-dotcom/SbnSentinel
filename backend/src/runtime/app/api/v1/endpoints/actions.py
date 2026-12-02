@@ -1,3 +1,4 @@
+from app.core.authorization_errors import AuthorizationRefusal
 from app.api.permissions import PermissionRouter
 from fastapi import HTTPException, Depends
 from pydantic import BaseModel
@@ -64,10 +65,10 @@ async def create_operational_action(
             allowed_types = json.loads(mapping_row.allowed_action_types_json)
 
         if request.action_type not in allowed_types:
-            raise HTTPException(status_code=403, detail="Action type not permitted by governance mapping.")
+            raise AuthorizationRefusal(status_code=403, detail="Action type not permitted by governance mapping.")
 
         if rec_row.intended_target_reference and request.target_reference != rec_row.intended_target_reference:
-            raise HTTPException(status_code=403, detail="Target reference does not match intended target.")
+            raise AuthorizationRefusal(status_code=403, detail="Target reference does not match intended target.")
 
         # D6 Correction: Canonical material intent & concurrency protection
         canonical_req = json.dumps(request.parameters, sort_keys=True) if request.parameters else "{}"

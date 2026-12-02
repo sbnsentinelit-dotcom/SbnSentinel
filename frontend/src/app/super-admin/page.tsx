@@ -4,6 +4,7 @@ import { authStorage } from '@/utils/authStorage';
 import React, { useEffect, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { SuperAdminPanel } from '@/components/CommandCenter/SuperAdminPanel';
+import { AccessDeniedView } from '@/components/CommandCenter/AccessDeniedView';
 import { usePermissions } from '@/hooks/usePermissions';
 import { signOut } from '@/utils/signOut';
 import { startSessionHeartbeat } from '@/utils/sessionActivity';
@@ -22,20 +23,24 @@ export default function SuperAdminPage() {
     if (grants === null) return;
     const userData = authStorage().getItem('user');
 
-    if (!token || !grants.has('super_admin.get_platform_stats')) {
-      router.replace(token ? '/dashboard' : '/');
+    if (!token) {
+      router.replace('/');
     } else {
       setUser(JSON.parse(userData || '{}'));
       setIsLoading(false);
     }
   }, [router, grants]);
 
-  if (isLoading || !grants?.has('super_admin.get_platform_stats')) {
+  if (isLoading || grants === null) {
     return (
       <div className="h-screen w-screen bg-[#0B1121] flex items-center justify-center">
         <div className="w-10 h-10 border-4 border-slate-700 border-t-[#EEEAFE]0 rounded-full animate-spin"></div>
       </div>
     );
+  }
+
+  if (!grants.has('super_admin.get_platform_stats')) {
+    return <main className="min-h-screen bg-[#0B1121]"><AccessDeniedView onReturn={() => router.replace('/dashboard')} /></main>;
   }
 
   return (

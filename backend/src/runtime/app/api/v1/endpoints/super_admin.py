@@ -1,3 +1,4 @@
+from app.core.authorization_errors import AuthorizationRefusal
 from app.api.permissions import PermissionRouter
 from app.models.audit import AuditLogModel
 from app.models.user import User, UserRole, ROLE_LABELS, canonical_role
@@ -21,7 +22,7 @@ def require_super_admin(email: str, db: Session):
         User.role == UserRole.SYSTEM_ADMINISTRATOR.value
     ).first()
     if not user:
-        raise HTTPException(status_code=403, detail="Super admin access required.")
+        raise AuthorizationRefusal(status_code=403, detail="Super admin access required.")
     return user
 
 
@@ -40,7 +41,7 @@ def get_platform_stats(org_id: Optional[str] = None, db: Session = Depends(get_d
     if org_id:
         from app.api.permissions import effective_permissions
         if "financial_reports.get_owner_summary" not in effective_permissions(db, actor):
-            raise HTTPException(403, "Access denied")
+            raise AuthorizationRefusal(403, "Access denied")
         if not db.get(OrganizationModel, org_id):
             raise HTTPException(404, "Organization not found")
         scoped_paid = db.query(EncounterModel.copay).join(ClinicModel, ClinicModel.id == EncounterModel.clinic_id).filter(
@@ -108,7 +109,7 @@ def toggle_user_status(user_id: int, db: Session = Depends(get_db),
     if not user:
         raise HTTPException(status_code=404, detail="User not found")
     if user.role == UserRole.SYSTEM_ADMINISTRATOR.value:
-        raise HTTPException(status_code=403, detail="Cannot deactivate super admin")
+        raise AuthorizationRefusal(status_code=403, detail="Cannot deactivate super admin")
     if not user.is_active and not user.hashed_password:
         raise HTTPException(status_code=409, detail="This user has not accepted the invitation yet")
     user.is_active = not user.is_active

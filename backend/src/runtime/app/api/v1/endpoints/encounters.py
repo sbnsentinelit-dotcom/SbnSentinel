@@ -1,3 +1,4 @@
+from app.core.authorization_errors import AuthorizationRefusal, scoped_lookup_error
 import math
 from datetime import datetime
 from typing import List, Optional
@@ -203,7 +204,8 @@ def authorized_clinics(db: Session, current_user: User, clinic_id: Optional[str]
         return [selected_clinic(db, current_user, clinic_id).id]
     if clinic_id:
         if ids is not None and clinic_id not in ids:
-            raise HTTPException(status_code=404, detail="Clinic not found")
+            from app.models.clinic import ClinicModel
+            raise scoped_lookup_error(db, ClinicModel.id, clinic_id)
         return [clinic_id]
     return ids
 
@@ -221,8 +223,10 @@ def encounter_in_scope(db: Session, current_user: User, encounter_id: str, clini
     """One encounter, only when it belongs to a clinic the caller may use; otherwise 404."""
     enc = db.query(EncounterModel).filter(EncounterModel.id == encounter_id).first()
     ids = authorized_clinics(db, current_user, clinic_id) if enc is not None else None
-    if enc is None or (ids is not None and enc.clinic_id not in ids):
-        raise HTTPException(status_code=404, detail="Encounter record not found")
+    if enc is None:
+        raise HTTPException(404, "Not found")
+    if ids is not None and enc.clinic_id not in ids:
+        raise AuthorizationRefusal(404, "Not found")
     return enc
 
 
@@ -378,7 +382,7 @@ def trigger_seed_dubai(
     """
     from app.core.config import settings
     if getattr(settings, "ENVIRONMENT", "").upper() in ["PRODUCTION", "PROD"]:
-        raise HTTPException(status_code=403, detail="Demo data seeding is permanently disabled in production.")
+        raise AuthorizationRefusal(status_code=403, detail="Demo data seeding is permanently disabled in production.")
     from app.core.access import record
     from app.services.dubai_seed_service import DEMO_CLINIC_ID, DEMO_ORG_ID, seed_dubai_data
     try:
@@ -410,7 +414,7 @@ def create_encounter(
     Enforces write permissions and clinic facility ownership (BUG-026).
     """
     if current_user.role == UserRole.READ_ONLY_AUDITOR.value:
-        raise HTTPException(status_code=403, detail="Read-Only Auditor cannot create encounters")
+        raise AuthorizationRefusal(status_code=403, detail="Read-Only Auditor cannot create encounters")
 
     effective_clinic = encounter_in.clinic_id or getattr(current_user, 'clinic_id', None)
     if not effective_clinic:
@@ -521,7 +525,7 @@ def update_encounter(
     Enforces write permissions and facility isolation (BUG-026).
     """
     if current_user.role == UserRole.READ_ONLY_AUDITOR.value:
-        raise HTTPException(status_code=403, detail="Read-Only Auditor cannot modify encounters")
+        raise AuthorizationRefusal(status_code=403, detail="Read-Only Auditor cannot modify encounters")
 
     from app.core.config import settings
     flow_fields = (encounter_in.status, encounter_in.journey_stage, encounter_in.stage_timestamps,
@@ -530,7 +534,7 @@ def update_encounter(
         # Report 05 §05.6: a visit's status, stages and wait are read-only in the workbook integration
         # profile (staff reports go to POST /patient-flow/visits/{id}/status as events). Clinical
         # charting (notes, diagnosis, medications) stays editable.
-        raise HTTPException(status_code=403, detail="Encounter status is read-only in workbook integration profile (Report 05 §05.6)")
+        raise AuthorizationRefusal(status_code=403, detail="Encounter status is read-only in workbook integration profile (Report 05 §05.6)")
 
     enc = encounter_in_scope(db, current_user, encounter_id, clinic_id)
 
@@ -615,7 +619,7 @@ def delete_encounter(
     Enforces write permissions and facility isolation (BUG-026).
     """
     if current_user.role == UserRole.READ_ONLY_AUDITOR.value:
-        raise HTTPException(status_code=403, detail="Read-Only Auditor cannot delete encounters")
+        raise AuthorizationRefusal(status_code=403, detail="Read-Only Auditor cannot delete encounters")
 
     enc = encounter_in_scope(db, current_user, encounter_id, clinic_id)
 

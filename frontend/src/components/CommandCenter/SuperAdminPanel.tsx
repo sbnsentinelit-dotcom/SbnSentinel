@@ -43,9 +43,10 @@ export const SuperAdminPanel: React.FC<SuperAdminProps> = ({ onLogout, user, can
     return () => { active = false; };
   }, [financeOrg, activeTab, canReadInvoices]);
   const [clinics, setClinics] = useState<any[]>([]);
-  const financeSelector = <label className="block text-xs mt-2">Financial organization
-    <select value={financeOrg} onChange={e => { setRevenue(null); setFinanceOrg(e.target.value); }} className="ml-2 bg-[var(--color-surface)]">
-      <option value="">Select organization</option>{clinics.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}
+  const financeSelector = <label className="mt-2 inline-flex max-w-full flex-wrap items-center gap-2 rounded-[16px] border border-white/10 bg-white/5 px-3 py-2 text-xs font-bold text-white">
+    <Building2 aria-hidden="true" className="h-4 w-4 shrink-0 text-white/70" />Financial organization
+    <select value={financeOrg} onChange={e => { setRevenue(null); setFinanceOrg(e.target.value); }} className="min-w-0 max-w-full cursor-pointer bg-transparent focus-visible:outline-2">
+      <option className="bg-[var(--color-surface)]" value="">Select organization</option>{clinics.map(c => <option className="bg-[var(--color-surface)]" key={c.id} value={c.id}>{c.name}</option>)}
     </select>
   </label>;
   const [usersList, setUsersList] = useState<any[]>([]);
@@ -755,7 +756,7 @@ export const SuperAdminPanel: React.FC<SuperAdminProps> = ({ onLogout, user, can
                 </div>
 
                 <div className="pt-6 border-t border-white/10 mt-6">
-                  <h4 className="text-sm font-bold text-white mb-4">Business Rules Engine (PASME Config)</h4>
+                  <h4 className="text-sm font-bold text-white mb-4">Business Rules Engine</h4>
                   <div className="space-y-3">
                     {pasmeRules.map(rule => (
                       <div key={rule.rule_id} className="flex items-center justify-between p-4 bg-white/5 border border-white/10 rounded-2xl">

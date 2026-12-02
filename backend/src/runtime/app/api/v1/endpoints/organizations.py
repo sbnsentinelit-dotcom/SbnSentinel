@@ -1,5 +1,6 @@
 """MS-001 Organization management: the Platform Administrator creates, views, edits, suspends and
 activates organizations. An Organization Administrator can read their own organization."""
+from app.core.authorization_errors import AuthorizationRefusal
 from datetime import datetime
 from typing import Optional
 
@@ -113,7 +114,7 @@ def ownership_review(db: Session = Depends(get_db), actor: User = Depends(platfo
 @router.get("/{org_id}")
 def get_organization(org_id: str, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
     if not is_platform(current_user) and org_id != require_org(current_user):
-        raise HTTPException(status_code=404, detail="Organization not found")
+        raise AuthorizationRefusal(404, "Not found")
     return _read_view(db, _org(db, org_id), current_user)
 
 

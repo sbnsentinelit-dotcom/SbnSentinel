@@ -1,3 +1,4 @@
+from app.core.authorization_errors import AuthorizationRefusal
 from app.api.permissions import PermissionRouter
 from fastapi import Depends, HTTPException
 from sqlalchemy.orm import Session
@@ -38,7 +39,7 @@ def get_historical_recommendation(
     # Missing or unresolvable ownership must deny access for ordinary users
     if current_user.role != UserRole.SYSTEM_ADMINISTRATOR.value:
         if not rec.intended_target_reference:
-            raise HTTPException(status_code=403, detail="Missing intended target reference denies access")
+            raise AuthorizationRefusal(status_code=403, detail="Missing intended target reference denies access")
         get_signal_for_actor(db, current_user, rec.intended_target_reference)
     if current_user.role == UserRole.READ_ONLY_AUDITOR.value:
         return {"recommendation_id": rec.recommendation_id, "status": rec.status}
@@ -98,7 +99,7 @@ def get_reproduction(
     # Missing or unresolvable ownership must deny access for ordinary users
     if current_user.role != UserRole.SYSTEM_ADMINISTRATOR.value:
         if not rec.intended_target_reference:
-            raise HTTPException(status_code=403, detail="Missing intended target reference denies access")
+            raise AuthorizationRefusal(status_code=403, detail="Missing intended target reference denies access")
         get_signal_for_actor(db, current_user, rec.intended_target_reference)
 
     if current_user.role == UserRole.READ_ONLY_AUDITOR.value:

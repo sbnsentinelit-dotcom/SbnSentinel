@@ -2,11 +2,12 @@
 Live Patient Flow API. Reads never write: the snapshot is calculated from the clinic's visit
 events. Staff actions are recorded as events or as actions with their connector receipts.
 """
+from app.core.authorization_errors import AuthorizationRefusal, scoped_lookup_error
 from typing import Optional
 
 from app.api.permissions import PermissionRouter
 from fastapi import Depends, HTTPException, Query
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.orm import Session
 
 from app.api.deps import RoleChecker
@@ -34,7 +35,15 @@ def _actor(user: User) -> str:
     return getattr(user, "email", None) or str(getattr(user, "id", "unknown"))
 
 
-def _refused(exc: Exception):
+def _refused(exc: Exception, db=None, clinic=None, visit_id=None, room_id=None):
+    if isinstance(exc, LookupError) and db is not None:
+        if room_id is not None:
+            raise scoped_lookup_error(db, ClinicRoomModel.id, room_id) from exc
+        if visit_id is not None and not flow.visit_exists(db, clinic, visit_id) and (
+            db.query(flow.EncounterModel.id).filter_by(id=visit_id).first()
+            or db.query(flow.VisitEventModel.id).filter_by(visit_id=visit_id).first()
+        ):
+            raise AuthorizationRefusal(404, "Not found") from exc
     if isinstance(exc, LookupError):
         raise HTTPException(status_code=404, detail=str(exc))
     raise HTTPException(status_code=409, detail=str(exc))
@@ -45,15 +54,17 @@ def _refused(exc: Exception):
 def get_patient_flow(period: str = Query("Today"), department: Optional[str] = Query(None),
                      priority: Optional[str] = Query(None), clinic_id: Optional[str] = Query(None),
                      db: Session = Depends(get_db), current_user: User = Depends(RoleChecker(_READ_ROLES))):
+    """Return a clinic queue or the auditor's redacted audit_summary, identified by projection."""
     clinic = _clinic_for(current_user, db, clinic_id)
     snapshot = flow.snapshot(db, clinic, period=period, department=department, priority=priority)
     if current_user.role == UserRole.READ_ONLY_AUDITOR.value:
         from app.models.patient_flow import PatientFlowActionModel as Action
-        rows = db.query(Action.action_id, Action.action_type, Action.status, Action.created_at).filter_by(
-            clinic_id=clinic).order_by(Action.created_at.desc(), Action.id.desc()).limit(100)
-        return {**{key: snapshot[key] for key in ("clinic_id", "period", "as_of", "today", "total")},
+        rows = (flow.owned_actions(db, clinic)
+                .with_entities(Action.action_id, Action.action_type, Action.status, Action.created_at)
+                .order_by(Action.created_at.desc(), Action.id.desc()).limit(100))
+        return {"projection": "audit_summary", **{key: snapshot[key] for key in ("clinic_id", "period", "as_of", "today", "total")},
                 "actions": [row._asdict() for row in rows]}
-    return snapshot
+    return {**snapshot, "projection": "queue"}
 
 
 @router.get("/providers")
@@ -96,7 +107,7 @@ def post_visit_status(visit_id: str, body: StatusReport, clinic_id: Optional[str
     try:
         return flow.report_status(db, clinic, visit_id, body.status, _actor(current_user))
     except (LookupError, flow.PatientFlowError) as exc:
-        _refused(exc)
+        _refused(exc, db, clinic=clinic, visit_id=visit_id)
 
 
 class RoomAssignment(BaseModel):
@@ -110,11 +121,12 @@ def post_visit_room(visit_id: str, body: RoomAssignment, clinic_id: Optional[str
     try:
         return flow.assign_room(db, clinic, visit_id, body.room, _actor(current_user))
     except (LookupError, flow.PatientFlowError) as exc:
-        _refused(exc)
+        _refused(exc, db, clinic=clinic, visit_id=visit_id)
 
 
 class ActionRequest(BaseModel):
-    idempotency_key: Optional[str] = None
+    model_config = ConfigDict(extra="forbid")
+    idempotency_key: Optional[str] = Field(None, min_length=1, max_length=160)
 
 
 @router.post("/visits/{visit_id}/call")
@@ -123,8 +135,8 @@ def post_visit_call(visit_id: str, body: ActionRequest, clinic_id: Optional[str]
     clinic = _clinic_for(current_user, db, clinic_id)
     try:
         return flow.call_patient(db, clinic, visit_id, _actor(current_user), body.idempotency_key)
-    except LookupError as exc:
-        _refused(exc)
+    except (LookupError, flow.PatientFlowError) as exc:
+        _refused(exc, db, clinic=clinic, visit_id=visit_id)
 
 
 @router.post("/suggestions/{suggestion_id}/approve")
@@ -179,7 +191,7 @@ def delete_room(room_id: int, clinic_id: Optional[str] = Query(None), db: Sessio
     clinic = _clinic_for(current_user, db, clinic_id)
     room = db.query(ClinicRoomModel).filter(ClinicRoomModel.id == room_id, ClinicRoomModel.clinic_id == clinic).first()
     if not room:
-        raise HTTPException(status_code=404, detail="Room not found in this clinic")
+        raise scoped_lookup_error(db, ClinicRoomModel.id, room_id)
     snap_rooms = flow.snapshot(db, clinic)["rooms"]
     if any(r["id"] == room_id and r["status"] == "Occupied" for r in snap_rooms):
         raise HTTPException(status_code=409, detail=f"{room.name} is occupied")
@@ -199,7 +211,7 @@ def post_room_status(room_id: int, body: RoomStatus, clinic_id: Optional[str] = 
     try:
         return flow.set_room_status(db, clinic, room_id, body.status, _actor(current_user))
     except (LookupError, flow.PatientFlowError) as exc:
-        _refused(exc)
+        _refused(exc, db, room_id=room_id)
 
 
 class RoomDoctor(BaseModel):
@@ -212,7 +224,7 @@ def post_room_doctor(room_id: int, body: RoomDoctor, clinic_id: Optional[str] = 
     clinic = _clinic_for(current_user, db, clinic_id)
     room = db.query(ClinicRoomModel).filter(ClinicRoomModel.id == room_id, ClinicRoomModel.clinic_id == clinic).first()
     if not room:
-        raise HTTPException(status_code=404, detail="Room not found in this clinic")
+        raise scoped_lookup_error(db, ClinicRoomModel.id, room_id)
     room.doctor = body.doctor or None
     db.commit()
     return {"id": room.id, "name": room.name, "doctor": room.doctor}

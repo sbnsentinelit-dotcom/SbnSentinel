@@ -8,18 +8,18 @@ import { trendFromDaily } from '@/utils/dailyTrend';
 import { uaeGreeting } from '@/utils/greeting';
 import React, { useState, useEffect } from 'react';
 import { createPortal } from 'react-dom';
-import { Search, Bell, Mail, Sun, LayoutDashboard, BrainCircuit, Users, Calendar, DollarSign, FileText, BarChart2, Settings, HelpCircle, LogOut, ChevronDown, CheckCircle2, Clock, AlertTriangle, ChevronRight, Plus, Moon, User, Activity, X, Cpu, Check, Menu, Shield, CreditCard, Database, Building2, ClipboardList, MessageSquare } from 'lucide-react';
+import { Search, Bell, Sun, LayoutDashboard, BrainCircuit, Users, Calendar, DollarSign, FileText, BarChart2, Settings, HelpCircle, LogOut, ChevronDown, CheckCircle2, Clock, AlertTriangle, ChevronRight, Plus, Moon, User, Activity, X, Cpu, Check, Menu, Shield, CreditCard, Database, Building2, ClipboardList, MessageSquare } from 'lucide-react';
 import { StatCard } from '@/components/CommandCenter/StatCard';
 import { SignalFeed } from '@/components/CommandCenter/SignalFeed';
 import { RevenueImpact } from '@/components/CommandCenter/RevenueImpact';
 import { ConnectorsView } from '@/components/CommandCenter/ConnectorsView';
 import { IntelligenceView } from '@/components/CommandCenter/IntelligenceView';
-import { VisitAuditView } from '@/components/CommandCenter/VisitAuditView';
-import { PatientFlowView } from '@/components/CommandCenter/PatientFlowView';
+import { PatientFlowScreen } from '@/components/CommandCenter/PatientFlowScreen';
 import { ScheduleOptimizerView } from '@/components/CommandCenter/ScheduleOptimizerView';
 import { ClinicalLogsView } from '@/components/CommandCenter/ClinicalLogsView';
 import { RevenueReportsView } from '@/components/CommandCenter/RevenueReportsView';
 import { TeamMessagingView } from '@/components/CommandCenter/TeamMessagingView';
+import { HeaderMail } from '@/components/CommandCenter/HeaderMail';
 import { SettingsView } from '@/components/CommandCenter/SettingsView';
 import { HelpSupportView } from '@/components/CommandCenter/HelpSupportView';
 import { AuditLogsView } from '@/components/CommandCenter/AuditLogsView';
@@ -435,6 +435,20 @@ export default function Dashboard() {
     }} />;
   }
 
+  const renderClinicSelector = (showLabel = false) => clinicDirectory && (
+    <label className="inline-flex max-w-full items-center gap-2 rounded-[16px] border border-white/10 bg-white/5 px-4 py-2.5 text-sm font-bold text-white premium-shadow">
+      <Building2 aria-hidden="true" className="w-4 h-4 shrink-0 text-white/70" />
+      <span className={showLabel ? undefined : 'sr-only'}>Clinical workspace clinic</span>
+      <select className="min-w-0 max-w-52 cursor-pointer bg-transparent focus-visible:outline-2" value={scopeClinic} onChange={e => {
+        sessionStorage.setItem('clinical-clinic:' + uid, e.target.value); setScopeClinic(e.target.value);
+      }}>
+        <option className="bg-[var(--color-surface)]" value="">Select clinic</option>
+        {clinicOptions.map(c => <option className="bg-[var(--color-surface)]" key={c.id} value={c.id}>{c.name}</option>)}
+      </select>
+    </label>
+  );
+
+
   return (
     <>
       {/* Global Toast Banner */}
@@ -631,10 +645,12 @@ export default function Dashboard() {
                   )}
                 </div>
 
-                {canOpen('team-messaging') && <button aria-label="Open team messages"
-                  onClick={() => { setIsMsgOpen(false); setActiveTab('team-messaging'); }}>
-                  <Mail className="w-5 h-5 text-white/80" />
-                </button>}
+                {uid && canOpen('team-messaging') && can('clinic_chat.inbox') && can('clinic_chat.messages') &&
+                  <HeaderMail key={JSON.stringify([uid, scopeClinic])} clinic={scopeClinic} me={Number(uid)} open={isMsgOpen}
+                    toggle={() => { setIsMsgOpen(!isMsgOpen); setIsNotifOpen(false); setIsProfileOpen(false); }}
+                    close={() => setIsMsgOpen(false)} clinicSelector={renderClinicSelector(true)}
+                    canDirect={can('clinic_chat.direct_message')} canMarkRead={can('clinic_chat.mark_read')} canAnnounce={can('clinic_chat.announce')}
+                    openWorkspace={canOpen('clinical-logs') ? () => { setIsMsgOpen(false); setActiveTab('clinical-logs'); } : undefined} />}
 
                 <div className="relative mr-2 px-3 py-1.5 bg-white/10 border border-white/10 rounded-[10px] text-xs font-bold text-white flex items-center gap-1.5 select-none">
                   <Shield className="w-3.5 h-3.5 text-blue-400" />
@@ -740,24 +756,29 @@ export default function Dashboard() {
 
           <div className="flex-1 overflow-auto px-8 pb-8 pt-2 relative z-10 custom-scrollbar">
 
-            {clinicDirectory && ['dashboard', 'patient-flow', 'clinical-logs', 'schedule', 'intelligence'].includes(activeTab) &&
-              <label className="flex items-center gap-3 text-sm mb-3">Clinical workspace clinic
-                <select value={scopeClinic} onChange={e => {
-                  sessionStorage.setItem('clinical-clinic:' + uid, e.target.value); setScopeClinic(e.target.value);
-                }}>
-                  <option value="">Select clinic</option>
-                  {clinicOptions.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}
-                </select>
-              </label>}
+            {clinicDirectory && ['clinical-logs', 'schedule', 'intelligence'].includes(activeTab) &&
+              <div className="mb-3">{renderClinicSelector(true)}</div>}
             {finance.select_tenant && ['dashboard', 'revenue-reports', 'settings-billing'].includes(activeTab) && (
-              <label className="flex items-center gap-3 text-sm">Financial organization
-                <select value={financeOrg} onChange={e => { setFinanceOrg(e.target.value); setActivePlan(''); }}>
-                  <option value="">Select organization</option>
-                  {financeOrgs.map(org => <option key={org.id} value={org.id}>{org.name}</option>)}
+              <label className="inline-flex max-w-full flex-wrap items-center gap-2 rounded-[16px] border border-white/10 bg-white/5 px-4 py-2.5 text-sm font-bold text-white premium-shadow">
+                <Building2 aria-hidden="true" className="w-4 h-4 shrink-0 text-white/70" />Financial organization
+                <select className="min-w-0 max-w-full cursor-pointer bg-transparent focus-visible:outline-2" value={financeOrg} onChange={e => { setFinanceOrg(e.target.value); setActivePlan(''); }}>
+                  <option className="bg-[var(--color-surface)]" value="">Select organization</option>
+                  {financeOrgs.map(org => <option className="bg-[var(--color-surface)]" key={org.id} value={org.id}>{org.name}</option>)}
                 </select>
               </label>
             )}
-            {activeTab === 'denied' && <AccessDeniedView onReturn={() => canOpen('dashboard') ? setActiveTab('dashboard') : signOut().then(() => router.replace('/'))} />}
+            {activeTab === 'denied' && <AccessDeniedView onReturn={() => {
+              if (!canOpen('dashboard')) {
+                void signOut().then(() => router.replace('/'));
+                return;
+              }
+              const url = new URL(window.location.href);
+              if (url.searchParams.get('view') === 'finance') {
+                url.searchParams.delete('view');
+                router.replace(url.pathname + url.search + url.hash);
+              }
+              setActiveTab('dashboard');
+            }} />}
             {activeTab === 'dashboard' && (
               <div className="max-w-[1600px] mx-auto space-y-6 animate-in fade-in duration-500">
                 {/* Hero */}
@@ -768,6 +789,7 @@ export default function Dashboard() {
                     <p className="text-sm text-white/70 font-medium hidden md:block">Real-time overview of clinic operations across all doctors and intelligence engine outputs.</p>
                   </div>
                   <div className="flex flex-wrap items-center gap-2 md:gap-4">
+                    {renderClinicSelector()}
                     <div className="relative">
                       <div
                         onClick={() => { setIsNotifOpen(false); setIsMsgOpen(false); setIsProfileOpen(false); document.getElementById('providerDropdown')?.classList.toggle('hidden'); }}
@@ -889,7 +911,7 @@ export default function Dashboard() {
                 {/* Bottom Row */}
                 <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
                   {/* Patient Flow Donut */}
-                  <div className="bg-gradient-to-br from-[#2E1055] to-[#120524] rounded-[24px] border border-white/10 p-6 shadow-[0_20px_50px_rgba(46,16,85,0.3)] card-hover text-white">
+                  {canOpen('patient-flow') && <div className="bg-gradient-to-br from-[#2E1055] to-[#120524] rounded-[24px] border border-white/10 p-6 shadow-[0_20px_50px_rgba(46,16,85,0.3)] card-hover text-white">
                     <h3 className="text-base font-bold text-white flex items-center gap-2 mb-6">
                       <Users className="w-5 h-5 text-[#2563EB]" /> Patient Flow Overview
                     </h3>
@@ -939,7 +961,7 @@ export default function Dashboard() {
                     <div className="mt-6 flex justify-center">
                       <button onClick={() => setActiveTab('patient-flow')} className="text-sm font-bold text-[#2563EB] flex items-center gap-1 hover:underline cursor-pointer">View Full Report <ChevronRight className="w-4 h-4" /></button>
                     </div>
-                  </div>
+                  </div>}
                   {/* Critical Alerts */}
                   {signalsAllowed && <div className="bg-gradient-to-br from-[#2E1055] to-[#120524] rounded-[24px] border border-white/10 p-6 shadow-[0_20px_50px_rgba(46,16,85,0.3)] card-hover text-white">
                     <div className="flex items-center justify-between mb-6">
@@ -1134,11 +1156,12 @@ export default function Dashboard() {
             {activeTab === 'signals' && <SignalFeed setActiveTab={setActiveTab} onSignalSelect={(id) => { setReturnTab('signals'); setActiveSignalId(id); setActiveTab('signals-detail'); }} />}
             {activeTab === 'signals-detail' && <SignalsDetailView initialSignalId={activeSignalId} onClose={() => { setActiveSignalId(null); setActiveTab(returnTab || 'intelligence'); }} />}
             {activeTab === 'connectors' && <ConnectorsView />}
-            {activeTab === 'patient-flow' && scopeClinic && (can('patient_flow.post_visit_status') ? <PatientFlowView key={scopeClinic} canScan={can('insurance.simulate_ocr_scan')} canVerify={can('insurance.verify_patient_eligibility')} canSetupRooms={can('patient_flow.post_room')} canRemoveRooms={can('patient_flow.delete_room')} /> : <VisitAuditView key={scopeClinic} clinic={scopeClinic} />)}
+            {activeTab === 'patient-flow' && !scopeClinic && renderClinicSelector()}
+            {activeTab === 'patient-flow' && scopeClinic && grants && <PatientFlowScreen key={JSON.stringify([scopeClinic, uid, userRole])} clinic={scopeClinic} grants={grants} clinicSelector={renderClinicSelector()} />}
             {activeTab === 'schedule' && scopeClinic && <ScheduleOptimizerView key={scopeClinic} />}
             {activeTab === 'clinical-logs' && scopeClinic && <ClinicalLogsView key={scopeClinic} canExport={can('encounters.export_encounters')} canSeed={can('encounters.trigger_seed_dubai') && scopeClinic === 'DXB-CLINIC-01'} />}
             {activeTab === 'revenue-reports' && (!finance.report_view ? <AccessDeniedView onReturn={() => setActiveTab('dashboard')} /> : financeReady && <RevenueReportsView key={financeOrg} financeOrg={financeOrg} canExport={finance.report_export} />)}
-            {activeTab === 'team-messaging' && <TeamMessagingView canAnnounce={can('clinic_chat.announce')} />}
+            {activeTab === 'team-messaging' && <TeamMessagingView canAnnounce={can('clinic_chat.announce')} canDirect={can('clinic_chat.direct_message')} canMarkRead={can('clinic_chat.mark_read')} />}
             {activeTab === 'audit-logs' && <AuditLogsView />}
             {(activeTab === 'settings' || activeTab.startsWith('settings-')) && (
               (activeTab === 'settings-billing' && !finance.billing_view)

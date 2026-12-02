@@ -2,6 +2,7 @@
 SES-002: Internal Data Flow & Event Processing Specification
 Pipeline API — Exposes event submission, tracing, and monitoring endpoints.
 """
+from app.core.authorization_errors import AuthorizationRefusal, scoped_lookup_error
 from app.api.permissions import PermissionRouter
 from fastapi import HTTPException, Depends, Query, BackgroundTasks
 from typing import Optional
@@ -81,7 +82,7 @@ def submit_event(
     clinic = selected_clinic(db, current_user, clinic_id)
     for key, expected in (("org_id", clinic.org_id), ("organization_id", clinic.org_id), ("clinic_id", clinic.id)):
         if key in request.raw_payload and request.raw_payload[key] != expected:
-            raise HTTPException(403, "Event scope mismatch")
+            raise AuthorizationRefusal(403, "Event scope mismatch")
     try:
         if not request.raw_payload:
             raise ValueError("Payload cannot be empty")
@@ -158,7 +159,7 @@ def get_event_trace(
     """
     clinic = selected_clinic(db, current_user, clinic_id)
     if not db.query(OperationalEventModel.id).filter_by(id=event_id, clinic_id=clinic.id, org_id=clinic.org_id).first():
-        raise HTTPException(404, "Event not found")
+        raise scoped_lookup_error(db, OperationalEventModel.id, event_id)
     trace = processing_orchestrator.get_event_trace(event_id)
     if not trace:
         raise HTTPException(status_code=404, detail=f"Event {event_id} not found")

@@ -1,5 +1,5 @@
 from app.api.permissions import PermissionRouter
-from fastapi import Depends, Query, Request, Response
+from fastapi import Depends, HTTPException, Query, Request, Response
 from typing import Optional
 from datetime import datetime, timezone
 from sqlalchemy.orm import Session
@@ -262,6 +262,8 @@ def download_snapshot_csv(
     snapshot = db.query(ReportSnapshotModel).filter(ReportSnapshotModel.snapshot_id == snapshot_id,
                                                     ReportSnapshotModel.clinic_id.in_(ids)).first()
     if snapshot is None:
+        if not db.query(ReportSnapshotModel.snapshot_id).filter(ReportSnapshotModel.snapshot_id == snapshot_id).first():
+            raise HTTPException(404, "Not found")
         refuse(request, db, current_user, 404, "report_snapshot", snapshot_id)
     csv_data = financial_reporting_service.export_csv(snapshot)
     return Response(

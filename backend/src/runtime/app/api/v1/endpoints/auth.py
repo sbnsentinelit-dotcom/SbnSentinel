@@ -1,3 +1,4 @@
+from app.core.authorization_errors import AuthorizationRefusal
 from datetime import timedelta, datetime
 from typing import Optional
 from app.api.permissions import PermissionRouter
@@ -176,7 +177,7 @@ def login_access_token(user_in: UserLogin, request: Request, db: Session = Depen
     if not is_platform(user) and org_is_suspended(db, user.org_id):
         record(db, user, "SECURITY:FAILED_LOGIN_ORG_SUSPENDED", "Authentication", correlation_id="Auth")
         db.commit()
-        raise HTTPException(status_code=403, detail="Your organization is suspended. Contact your platform administrator.")
+        raise AuthorizationRefusal(status_code=403, detail="Your organization is suspended. Contact your platform administrator.")
 
     if canonical_role(user.role) != user.role:
         user.role = canonical_role(user.role)
@@ -425,7 +426,7 @@ def accept_invite(payload: AcceptInviteRequest, db: Session = Depends(get_db), i
         raise HTTPException(status_code=400, detail="Accept the terms of use to activate your account")
     passwords.validate(payload.new_password, payload.confirm_password, user.email)
     if org_is_suspended(db, user.org_id):
-        raise HTTPException(status_code=403, detail="Your organization is suspended")
+        raise AuthorizationRefusal(status_code=403, detail="Your organization is suspended")
 
     passwords.consume(db, row)        # atomic: a second submission of the same link or code fails here
     now = datetime.utcnow()

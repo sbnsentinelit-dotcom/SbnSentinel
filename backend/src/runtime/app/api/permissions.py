@@ -1,4 +1,5 @@
 """MS-002 operation grants and scoped denial evidence."""
+from app.core.authorization_errors import AuthorizationRefusal
 from fastapi import APIRouter, Depends, HTTPException, Request
 from sqlalchemy import func
 from sqlalchemy.orm import Session
@@ -71,13 +72,10 @@ def authorize(operation):
                 grants, rejection = resolve_permissions(db, actor)
                 if operation not in grants:
                     rejection = rejection or "role lacks operation grant"
-                    raise HTTPException(403, "Access denied")
+                    raise AuthorizationRefusal(403, "Access denied")
             yield
-        except HTTPException as exc:
-            if exc.status_code not in (403, 404):
-                raise
+        except AuthorizationRefusal as exc:
             if not getattr(request.state, "denial_logged", False):
-                # Lookup errors on an owned route intentionally conceal whether a target exists.
                 reason = rejection or "operation or ownership refused"
                 if exc.status_code == 404:
                     reason = "target unavailable in authorized scope"
@@ -86,6 +84,10 @@ def authorize(operation):
                 log_denial(db, actor, operation, reason, target[0] or "operation", target[1])
                 request.state.denial_logged = True
             raise HTTPException(exc.status_code, "Not found" if exc.status_code == 404 else "Access denied") from exc
+        except HTTPException as exc:
+            if exc.status_code == 404:
+                raise HTTPException(404, "Not found") from exc
+            raise
     return check
 
 

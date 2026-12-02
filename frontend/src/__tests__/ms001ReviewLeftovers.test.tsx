@@ -85,7 +85,7 @@ describe('MS-001 review leftovers', () => {
       }
       return url.includes('/patient-flow') ? json({}) : undefined;
     });
-    render(<Provider store={store}><PatientFlowView /></Provider>);
+    render(<Provider store={store}><PatientFlowView grants={new Set(['patients.get_all_uae_patients'])} /></Provider>);
     expect(await screen.findByText('UAE Patient Master Directory (37 Records)')).toBeTruthy();
     expect(screen.getByText('37 Records')).toBeTruthy();
     expect(screen.getByText(/37 UAE Patients \(Master Sheet\)/)).toBeTruthy();

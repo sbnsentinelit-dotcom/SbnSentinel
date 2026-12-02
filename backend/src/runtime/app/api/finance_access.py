@@ -67,7 +67,7 @@ def report_clinics(request, db, actor, org_id=None, clinic_id=None):
     if is_platform(actor) and not (clinic_id or org_id):
         raise HTTPException(400, "Select an organization or clinic")
     if org_id and not db.get(OrganizationModel, org_id):
-        refuse(request, db, actor, 404, "organization", org_id)
+        raise HTTPException(404, "Not found")
     ids = visible_clinic_ids(db, actor, org_id)
     if clinic_id:
         if ids is None:
@@ -75,8 +75,12 @@ def report_clinics(request, db, actor, org_id=None, clinic_id=None):
             exists = db.query(ClinicModel.id).join(
                 OrganizationModel, OrganizationModel.id == ClinicModel.org_id).filter(ClinicModel.id == clinic_id).first()
             if not exists:
+                if not db.get(ClinicModel, clinic_id):
+                    raise HTTPException(404, "Not found")
                 refuse(request, db, actor, 404, "clinic", clinic_id)
         elif clinic_id not in ids:
+            if not db.get(ClinicModel, clinic_id):
+                raise HTTPException(404, "Not found")
             refuse(request, db, actor, 404, "clinic", clinic_id)
         return [clinic_id]
     return ids
@@ -98,5 +102,5 @@ def billing_org(request: Request, org_id: Optional[str] = None, actor: User = De
     if not selected:
         raise HTTPException(400, "Select an organization")
     if not db.get(OrganizationModel, selected):
-        refuse(request, db, actor, 404, "organization", selected)
+        raise HTTPException(404, "Not found")
     return selected

@@ -166,3 +166,176 @@ def test_suspended_org_session_and_peer_admin_refusals(two_orgs):  # noqa: F811
         with SessionLocal() as db:
             db.get(OrganizationModel, a["org"]).status = "Active"
             db.commit()
+
+
+def test_empty_history_and_scoped_denial_counts(two_orgs):  # noqa: F811
+    from app.models.encounter import EncounterModel
+    own, other = two_orgs["A"], two_orgs["B"]
+    clinic = own["clinics"][0]
+    visit = "visit-" + _tag()
+    with SessionLocal() as db:
+        db.add(EncounterModel(
+            id=visit, patient_id="synthetic", clinic_id=clinic, provider_id="test-doctor",
+            date="2026-11-10", type="Consultation"))
+        db.commit()
+
+    def denials():
+        with SessionLocal() as db:
+            return db.query(AuditLogModel).filter_by(action="PERMISSION_DENIED", org_id=own["org"]).count()
+
+    before = denials()
+    empty = client.get(API + "/history/journeys/" + visit, headers=own["h"])
+    assert empty.status_code == 404 and denials() == before
+    denied = client.get(API + "/patient-flow", params={"clinic_id": other["clinics"][0]}, headers=own["h"])
+    assert denied.status_code == 404 and denied.json() == empty.json() and denials() == before + 1
+
+
+def test_retry_identifiers_are_independent_per_clinic(two_orgs):  # noqa: F811
+    from app.models.encounter import EncounterModel
+    from app.services.patient_flow_service import call_patient
+    with SessionLocal() as db:
+        receipts = []
+        for entry in [two_orgs["A"], two_orgs["B"]]:
+            for clinic in entry["clinics"]:
+                visit = "visit-" + _tag()
+                db.add(EncounterModel(
+                    id=visit, patient_id="synthetic", clinic_id=clinic, provider_id="test-doctor",
+                    date="2026-11-10", type="Consultation"))
+                db.commit()
+                first = call_patient(db, clinic, visit, "synthetic", "shared-within-fixture")
+                assert call_patient(db, clinic, visit, "synthetic", "shared-within-fixture") == first
+                receipts.append(first["action_id"])
+        assert len(set(receipts)) == 4
+
+
+def test_chat_cursor_resumes_authorized_pages_with_gaps(two_orgs):  # noqa: F811
+    owner = two_orgs["A"]
+    clinic = owner["clinics"][0]
+    reader, headers = member(owner["org"], clinic, UserRole.STAFF_USER.value)
+    writer, _ = member(owner["org"], clinic, UserRole.PRACTICE_MANAGER.value)
+    other, _ = member(owner["org"], clinic, UserRole.OPERATIONS_MANAGER.value)
+    url = API + "/pasme/chat/messages"
+    params = {"clinic_id": clinic, "paged": True, "limit": 3}
+
+    def read(**cursor):
+        response = client.get(url, headers=headers, params={**params, **cursor})
+        assert response.status_code == 200
+        return response.json()
+
+    def seed(start, stop):
+        with SessionLocal() as db:
+            for n in range(start, stop):
+                for recipient in (other, reader):
+                    db.add(ClinicMessage(org_id=owner["org"], clinic_id=clinic, sender_id=writer,
+                                         recipient_id=recipient, request_id=str(uuid4()), body=str(n)))
+            db.commit()
+
+    seed(0, 5)
+    initial = read()
+    assert [r["text"] for r in initial["messages"]] == ["2", "3", "4"] and initial["has_more"]
+    seed(5, 13)
+    cursor = initial["next_after"]
+    seen = initial["messages"].copy()
+    while True:
+        page = read(after=cursor)
+        seen.extend(page["messages"])
+        cursor = page["next_after"]
+        if not page["has_more"]:
+            break
+    assert read(after=cursor)["messages"] == []
+    older = read(before=initial["next_before"])
+    rows = older["messages"] + seen
+    assert [r["text"] for r in rows] == list(map(str, range(13)))
+    assert [r["id"] for r in rows] == sorted({r["id"] for r in rows})
+    assert not older["has_more"]
+
+
+def test_flow_projection_survives_individual_grant_change(two_orgs):  # noqa: F811
+    from app.models.authorization import RolePermission
+    tenant = two_orgs["A"]
+    clinic = tenant["clinics"][0]
+    role = UserRole.STAFF_USER.value
+    _, staff = member(tenant["org"], clinic, role)
+    _, auditor = member(tenant["org"], None, UserRole.READ_ONLY_AUDITOR.value)
+    path = API + "/patient-flow"
+
+    def snapshot(headers):
+        response = client.get(path, headers=headers, params={"clinic_id": clinic})
+        assert response.status_code == 200
+        return response.json()
+
+    summary = snapshot(auditor)
+    assert summary["projection"] == "audit_summary"
+    assert set(summary) == {"projection", "clinic_id", "period", "as_of", "today", "total", "actions"}
+    assert snapshot(staff)["projection"] == "queue"
+    edit = "patient_flow.post_visit_status"
+    assert edit in grants(staff)
+    with SessionLocal() as db:
+        db.delete(db.get(RolePermission, (role, edit)))
+        db.commit()
+    try:
+        assert edit not in grants(staff)
+        queue = snapshot(staff)
+        assert queue["projection"] == "queue" and isinstance(queue["queue"], list)
+    finally:
+        with SessionLocal() as db:
+            db.add(RolePermission(role=role, permission=edit))
+            db.commit()
+
+
+def test_clinic_inbox_tracks_only_seen_incoming_messages_after_rollout(two_orgs):  # noqa: F811
+    from app.models.clinic_message import ClinicMessageRead
+
+    a = two_orgs["A"]
+    clinic, sibling = a["clinics"]
+    sender, sender_headers = member(a["org"], clinic, UserRole.STAFF_USER.value)
+    reader, headers = member(a["org"], clinic, UserRole.PRACTICE_MANAGER.value)
+    _, observer = member(a["org"], clinic, UserRole.OPERATIONS_MANAGER.value)
+    root = API + "/pasme/chat"
+    scope = {"clinic_id": clinic}
+
+    def send(actor, route):
+        result = client.post(root + route, params=scope, headers=actor,
+                             json={"text": "Synthetic clinic note", "request_id": str(uuid4())})
+        assert result.status_code == 200
+        return result.json()["id"]
+
+    def inbox(actor):
+        result = client.get(root + "/inbox", params=scope, headers=actor)
+        assert result.status_code == 200
+        return result.json()
+
+    def mark(ids, peer):
+        return client.post(root + "/read", params=scope, headers=headers, json={"message_ids": ids, "peer_id": peer})
+
+    legacy = send(sender_headers, f"/direct/{reader}")
+    with SessionLocal() as db:
+        db.get(ClinicMessage, legacy).track_reads = False
+        db.commit()
+    one = send(sender_headers, f"/direct/{reader}")
+    two = send(sender_headers, f"/direct/{reader}")
+    announcement = send(a["h"], "/announcements")
+    outgoing = send(headers, f"/direct/{sender}")
+    for _ in range(2):
+        preview = inbox(headers)
+        assert preview["unread_count"] == 3
+        assert {r["id"] for r in preview["items"]} == {one, two, legacy, announcement}
+    assert {r["id"] for r in inbox(observer)["items"]} == {announcement}
+    page = client.get(root + "/messages", params={**scope, "peer_id": sender, "paged": True}, headers=headers).json()
+    assert {row["id"] for row in page["messages"] if row["unread"]} == {one, two}
+    assert outgoing in {row["id"] for row in page["messages"]}
+    assert mark([one, announcement], sender).status_code == 404
+    assert inbox(headers)["unread_count"] == 3
+    for _ in range(2):
+        assert mark([one, legacy], sender).status_code == 200
+    assert inbox(headers)["unread_count"] == 2
+    assert mark([announcement], None).status_code == 200
+    assert inbox(headers)["unread_count"] == 1
+    assert inbox(observer)["unread_count"] == 1
+    assert client.get(root + "/inbox", params={"clinic_id": sibling}, headers=headers).status_code == 404
+    with SessionLocal() as db:
+        assert db.query(ClinicMessageRead).filter_by(user_id=reader).count() == 2
+        before = db.query(AuditLogModel).filter_by(org_id=a["org"], action="PERMISSION_DENIED").count()
+    assert mark([999999991], sender).status_code == 404
+    with SessionLocal() as db:
+        assert db.query(AuditLogModel).filter_by(org_id=a["org"], action="PERMISSION_DENIED").count() == before

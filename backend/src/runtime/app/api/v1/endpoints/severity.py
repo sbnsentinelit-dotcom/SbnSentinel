@@ -3,6 +3,7 @@ Severity checks for the billing dashboard: review capacity (the clinic's open cl
 and payer filing risk (each open claim evaluated on its own). Reads never write; a backup preview never
 changes the live result. Assigning or releasing a roster reviewer is a recorded change.
 """
+from app.core.authorization_errors import scoped_lookup_error
 from datetime import datetime, timezone
 from typing import Optional
 
@@ -87,7 +88,7 @@ def assign_reviewer(entry_id: int, body: AssignIn, clinic_id: Optional[str] = No
     chosen = _selected_id(db, current_user, clinic_id)
     entry = next((e for e in _roster(db, current_user, chosen) if e.id == entry_id), None)
     if entry is None:
-        raise HTTPException(status_code=404, detail="Roster entry not found in your clinic.")
+        raise scoped_lookup_error(db, ReviewRosterModel.id, entry_id)
     if body.assigned and not entry.qualified:
         raise HTTPException(status_code=409, detail="Only a qualified reviewer can be assigned to claim reviews.")
     entry.assigned = body.assigned

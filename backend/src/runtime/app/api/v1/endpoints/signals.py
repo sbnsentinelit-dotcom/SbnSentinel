@@ -1,9 +1,10 @@
+from app.core.authorization_errors import AuthorizationRefusal, scoped_lookup_error
 from typing import Optional
 from datetime import datetime, timedelta, timezone
 from app.api.permissions import PermissionRouter
 from app.models.user import UserRole
 from app.api.deps import RoleChecker
-from fastapi import APIRouter, WebSocket, WebSocketDisconnect, Depends, HTTPException
+from fastapi import APIRouter, WebSocket, WebSocketDisconnect, Depends
 from sqlalchemy.orm import Session
 import asyncio
 import json
@@ -29,12 +30,12 @@ def _scoped_signal_query(db: Session, actor):
         return q
     org_id = getattr(actor, "org_id", None)
     if not org_id or org_id == "UNASSIGNED":
-        raise HTTPException(status_code=403, detail="Missing required organization scope")
+        raise AuthorizationRefusal(status_code=403, detail="Missing required organization scope")
     q = q.filter(SignalModel.org_id == org_id)
     if actor.role == UserRole.CLINIC_MANAGER.value:
         clinic_id = getattr(actor, "clinic_id", None)
         if not clinic_id:
-            raise HTTPException(status_code=403, detail="Missing required clinic scope")
+            raise AuthorizationRefusal(status_code=403, detail="Missing required clinic scope")
         q = q.filter(SignalModel.clinic_id == clinic_id)
     return q
 
@@ -543,7 +544,7 @@ def _record_review_state(db: Session, actor, signal_id: str, status: str, label:
     from app.services.data_audit_engine import data_audit_engine
     signal = _scoped_signal_query(db, actor).filter(SignalModel.id == signal_id).first()
     if not signal:
-        raise HTTPException(status_code=404, detail="Signal not found or out of scope")
+        raise scoped_lookup_error(db, SignalModel.id, signal_id)
     metadata = dict(signal.metadata_data or {})
     metadata["review_state"] = {
         "status": status,
@@ -579,7 +580,7 @@ def retrieve_signal_evidence(signal_id: str, db: Session = Depends(get_db),
     from app.services.evidence_retrieval import retrieve_claim_evidence
     signal = _scoped_signal_query(db, current_user).filter(SignalModel.id == signal_id).first()
     if signal is None:
-        raise HTTPException(status_code=404, detail="Signal not found")
+        raise scoped_lookup_error(db, SignalModel.id, signal_id)
     retrieval = retrieve_claim_evidence(db, signal, requested_by=current_user.email)
     return {"signal_id": signal_id, "retrieval": retrieval,
             "risk_evaluation": current_evaluation(signal.metadata_data or {})}

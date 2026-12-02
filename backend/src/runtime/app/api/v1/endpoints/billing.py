@@ -128,6 +128,8 @@ def verify_payment(data: VerifyPaymentRequest, request: Request, actor: User = D
                    org: str = Depends(billing_org), db: Session = Depends(get_db)):
     invoice = db.query(Invoice).filter_by(org_id=org, razorpay_order_id=data.razorpay_order_id).first()
     if invoice is None:
+        if not db.query(Invoice.razorpay_order_id).filter(Invoice.razorpay_order_id == data.razorpay_order_id).first():
+            raise HTTPException(404, "Not found")
         refuse(request, db, actor, 404, "payment_order", data.razorpay_order_id)
     _, gateway = provider()
     from razorpay.errors import SignatureVerificationError
@@ -195,6 +197,8 @@ def download_invoice(invoice_id: str, request: Request, org: str = Depends(billi
     from reportlab.pdfgen.canvas import Canvas
     inv = db.query(Invoice).filter_by(id=invoice_id, org_id=org).first()
     if inv is None:
+        if not db.query(Invoice.id).filter(Invoice.id == invoice_id).first():
+            raise HTTPException(404, "Not found")
         refuse(request, db, actor, 404, "invoice", invoice_id)
     out = io.BytesIO()
     pdf = Canvas(out)

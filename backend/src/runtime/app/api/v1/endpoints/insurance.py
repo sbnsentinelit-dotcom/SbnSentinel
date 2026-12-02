@@ -1,5 +1,6 @@
+from app.core.authorization_errors import AuthorizationRefusal
 from app.api.permissions import PermissionRouter
-from fastapi import Depends, HTTPException
+from fastapi import Depends
 from sqlalchemy.orm import Session
 from datetime import datetime, timezone
 import random
@@ -24,7 +25,7 @@ def simulate_ocr_scan(file_type: str = "image/png"):
     Extracts Payer Name, Member ID, Group Number, etc.
     """
     if getattr(settings, "ENVIRONMENT", "").upper() == "PRODUCTION" or not getattr(settings, "SYNTHETIC_TEST_ENABLED", False):
-        raise HTTPException(
+        raise AuthorizationRefusal(
             status_code=403,
             detail="Synthetic simulation disabled in production runtime. Requires source-verified document."
         )
@@ -73,9 +74,9 @@ def verify_patient_eligibility(
     Saves or updates the record in the database.
     """
     if current_user.role == UserRole.READ_ONLY_AUDITOR.value:
-        raise HTTPException(status_code=403, detail="Read-Only Auditor cannot verify or modify insurance records")
+        raise AuthorizationRefusal(status_code=403, detail="Read-Only Auditor cannot verify or modify insurance records")
     if getattr(settings, "ENVIRONMENT", "").upper() == "PRODUCTION" or not getattr(settings, "SYNTHETIC_TEST_ENABLED", False):
-        raise HTTPException(
+        raise AuthorizationRefusal(
             status_code=403,
             detail="Synthetic clearinghouse simulation disabled in production runtime. Requires authenticated EDI 270/271 connection."
         )

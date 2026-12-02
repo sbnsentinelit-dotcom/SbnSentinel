@@ -1,8 +1,9 @@
+from app.core.authorization_errors import AuthorizationRefusal
 from datetime import datetime
 from typing import List, Optional
 
 from app.api.permissions import PermissionRouter
-from fastapi import Depends, HTTPException
+from fastapi import Depends
 from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
@@ -31,7 +32,7 @@ def create_audit_log(
     The actor and scope are the authenticated user's, never taken from the request.
     """
     if audit_in.action.strip().upper() == "PERMISSION_DENIED":
-        raise HTTPException(403, "Reserved audit event")
+        raise AuthorizationRefusal(403, "Reserved audit event")
     row = record(db, current_user, audit_in.action, audit_in.module or audit_in.resource or "Audit",
                  correlation_id=audit_in.correlation_id)
     db.commit()

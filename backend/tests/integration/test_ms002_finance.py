@@ -30,6 +30,8 @@ def test_report_reads_snapshots_and_exports(two_orgs, platform):  # noqa: F811
     assert client.post(base + "/snapshot", headers=platform, params=target).status_code == 403
     assert client.post(base + "/snapshot", headers=b["h"], params=target).status_code == 404
     snap = client.post(base + "/snapshot", headers=clinic, params=target).json()["snapshot_id"]
+    missing = client.get(base + "/export/missing-synthetic-snapshot/csv", headers=clinic, params=target)
+    assert missing.status_code == 404 and missing.json() == {"detail": "Not found"}
     url = f"{base}/export/{snap}/csv"
     assert a["clinics"][0] in client.get(url, headers=a["h"]).text
     assert client.get(url, headers=clinic).status_code == 200

@@ -1,3 +1,4 @@
+from app.core.authorization_errors import AuthorizationRefusal, scoped_lookup_error
 from app.api.permissions import PermissionRouter
 from fastapi import HTTPException, Depends, status
 from sqlalchemy.orm import Session
@@ -64,7 +65,7 @@ def _scope_query(db: Session, actor):
 def _in_scope(db: Session, actor, connector_id: str) -> ConnectorModel:
     connector = _scope_query(db, actor).filter(ConnectorModel.id == connector_id).first()
     if not connector:
-        raise HTTPException(status_code=404, detail="Connector not found")
+        raise scoped_lookup_error(db, ConnectorModel.id, connector_id)
     return connector
 
 
@@ -75,7 +76,7 @@ def _clinic_for_connector(db: Session, actor, requested):
     if role_of(actor) in CLINIC_BOUND:
         own = require_clinic(actor, db)
         if requested and requested != own:
-            raise HTTPException(status_code=403, detail="Cross-scope access denied")
+            raise AuthorizationRefusal(status_code=403, detail="Cross-scope access denied")
         return own
     if requested and requested != "default":
         return clinic_for(db, actor, requested).id

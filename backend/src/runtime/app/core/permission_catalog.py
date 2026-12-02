@@ -26,6 +26,7 @@ PUBLIC = {
     "main.root",
 }
 
+# Every change here requires a matching Alembic revision for existing deployments.
 GROUPS = (
     # Create action for a named target clinic
     ((ORG,), (
@@ -294,6 +295,8 @@ GROUPS = (
     ((ORG, CLINIC, OPS, PRACTICE, STAFF,), (
         "clinic_chat.contacts",
         "clinic_chat.messages",
+        "clinic_chat.inbox",
+        "clinic_chat.mark_read",
         "clinic_chat.direct_message",
         "pasme.chat_rooms",
         "pasme.websocket_chat",
