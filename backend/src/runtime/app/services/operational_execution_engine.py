@@ -58,6 +58,7 @@ class OperationalExecutionEngine(BaseService):
             return {"status": "ERROR", "message": f"Invalid action type: {action_type_str}"}
 
         # P0-05 / P0-06 / SESR-005: Trusted Scope Enforcement (Item 1)
+        target_org_id = target_clinic_id = None
         if initiator_scope:
             from app.db.database import SessionLocal
             from app.models.encounter import EncounterModel
@@ -161,6 +162,7 @@ class OperationalExecutionEngine(BaseService):
             current_result=ExecutionResult.NOT_ATTEMPTED,
             # SESR-008: Propagate journey identity
             journey_id=journey_id,
+            org_id=target_org_id, clinic_id=target_clinic_id,
             intent_hash=intent_hash
         )
 

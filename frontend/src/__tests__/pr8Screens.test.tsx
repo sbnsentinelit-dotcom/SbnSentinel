@@ -46,6 +46,26 @@ beforeEach(() => {
 });
 
 describe('PR #8 screens', () => {
+  test.each(['settings-clinics', 'clinics'])('%s shows one clinic directory with working Add and Edit controls', async (menu) => {
+    const row = { id: 'C-1', name: 'Harbor QA Clinic', status: 'Active', org_id: 'O-1' };
+    install(url => {
+      if (url.includes('/clinics/?')) return json([row]);
+      if (url.endsWith('/clinics/C-1')) return json(row);
+      if (url.endsWith('/registration-options')) return json({ parents: [{id:'O-1',name:'Harbor'}], countries:{AE:['Asia/Dubai']} });
+    });
+    render(<SettingsView activeMenuProp={menu} canCreateClinic />);
+
+    expect(await screen.findAllByText('Harbor QA Clinic')).toHaveLength(1);
+    expect(screen.getAllByRole('table')).toHaveLength(1);
+    expect(screen.getAllByRole('heading', { name: 'Clinics & Facilities' })).toHaveLength(1);
+    fireEvent.click(screen.getByRole('button', { name: 'Add Clinic' }));
+    expect(screen.getByRole('heading', { name: 'Add New Clinic' })).toBeTruthy();
+    fireEvent.click(await screen.findByRole('button', { name: 'Cancel' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Edit' }));
+    expect(screen.getByRole('heading', { name: 'Edit Clinic' })).toBeTruthy();
+    expect(await screen.findByDisplayValue('Harbor QA Clinic')).toBeTruthy();
+  });
+
   test('the heartbeat reports activity to the activity endpoint, not a read', async () => {
     install(() => json({ recorded: true }));
     vi.useFakeTimers();
@@ -181,13 +201,43 @@ describe('PR #8 screens', () => {
     expect(screen.getByText(/1 of 2 connections failed/)).toBeTruthy();
   });
 
+  test('platform invoice history follows the selected organization and only displays saved invoices', async () => {
+    install(url => {
+      if (url.endsWith('/api/v1/organizations')) return json([
+        { id: 'SYN-A', name: 'Synthetic A', status: 'Active' },
+        { id: 'SYN-B', name: 'Synthetic B', status: 'Active' },
+      ]);
+      if (url.endsWith('/billing/invoices?org_id=SYN-A')) return json([
+        { id: 'fixture-invoice', amount: 32, currency: 'USD', date: 'Jan 1, 2026', status: 'Pending' },
+      ]);
+      if (url.endsWith('/billing/invoices?org_id=SYN-B')) return json([]);
+      if (url.includes('/super-admin/stats')) return json({});
+      if (url.endsWith('/pasme/health')) return json({ metrics: {}, modules: {} });
+      return json([]);
+    });
+    render(<SuperAdminPanel user={{}} onLogout={() => {}} canReadInvoices />);
+    fireEvent.click(await screen.findByRole('button', { name: /Subscriptions & Revenue/ }));
+    const select = await screen.findByRole('combobox', { name: /Financial organization/ });
+    await screen.findByRole('option', { name: 'Synthetic A' });
+    expect(calls.some(call => call.url.includes('/billing/invoices'))).toBe(false);
+    fireEvent.change(select, { target: { value: 'SYN-A' } });
+    await screen.findByText('fixture-invoice');
+    fireEvent.change(select, { target: { value: 'SYN-B' } });
+    await screen.findByText('No invoices for this organization.');
+    expect(screen.queryByText('fixture-invoice')).toBeNull();
+    expect(screen.queryByText(/INV-2026-00/)).toBeNull();
+  });
+
   test('the Platform Administrator edits an organization name and time zone', async () => {
+    let org = { id: 'ORG-1', name: 'Org One', status: 'Active', users: 1, clinics: 1, country: 'US',
+      time_zone: 'America/New_York', address: '', legal_name: 'Org One LLC', display_name: 'Org One',
+      organization_code: 'ONE', contact_email: 'owner@example.org', contact_person: 'Org owner', contact_phone: '+12025550123' };
     install((url, method, body) => {
-      if (url.endsWith('/api/v1/organizations') && method === 'GET') {
-        return json([{ id: 'ORG-1', name: 'Org One', status: 'Active', users: 1, clinics: 1, time_zone: 'UTC' }]);
-      }
-      if (url.endsWith('/api/v1/organizations/ORG-1') && method === 'PATCH') {
-        return json({ id: 'ORG-1', name: body.name, time_zone: body.time_zone, status: 'Active' });
+      if (url.endsWith('/registration-options')) return json({ countries: { US: ['America/New_York','America/Chicago'] } });
+      if (url.endsWith('/api/v1/organizations') && method === 'GET') return json([org]);
+      if (url.endsWith('/api/v1/organizations/ORG-1')) {
+        if (method === 'PATCH') org = { ...org, ...body };
+        return json(org);
       }
       if (url.endsWith('/api/v1/super-admin/stats')) return json({ total_clinics: 1 });
       if (url.endsWith('/api/v1/pasme/health')) return json({ maintenance_mode: false, metrics: {}, modules: {} });
@@ -197,12 +247,12 @@ describe('PR #8 screens', () => {
     const tab = await screen.findByRole('button', { name: /Clinics \(Tenants\)/ }, { timeout: 4000 });
     await act(async () => { fireEvent.click(tab); });
     await act(async () => { fireEvent.click(await screen.findByRole('button', { name: 'Edit Org One' })); });
-    fireEvent.change(screen.getByLabelText('Organization Name'), { target: { value: 'Org One Renamed' } });
-    fireEvent.change(screen.getByLabelText('Time Zone'), { target: { value: 'Asia/Dubai' } });
-    await act(async () => { fireEvent.click(screen.getByText('Save Organization')); });
+    fireEvent.change(await screen.findByLabelText('Organization name'), { target: { value: 'Org One Renamed' } });
+    fireEvent.change(screen.getByLabelText('Time zone'), { target: { value: 'America/Chicago' } });
+    await act(async () => { fireEvent.click(screen.getByText('Save organization')); });
     const patch = calls.find(c => c.method === 'PATCH');
     expect(patch?.url).toMatch(/\/api\/v1\/organizations\/ORG-1$/);
-    expect(patch?.body).toEqual({ name: 'Org One Renamed', time_zone: 'Asia/Dubai' });
+    expect(patch?.body).toEqual({ name: 'Org One Renamed', time_zone: 'America/Chicago' });
     expect(await screen.findByText('Org One Renamed')).toBeTruthy();
   });
 
@@ -215,12 +265,11 @@ describe('PR #8 screens', () => {
     expect(screen.getByText('Pending Clinic Registrations')).toBeTruthy();
   });
 
-  test('Export Audit Log stays in place, disabled, marked Not in V1', async () => {
+  test('Audit Logs offers no export (not in V1; owner removed the control, MS-002 Q11)', async () => {
     install(() => json([]));
     render(<AuditLogsView />);
-    const button = await screen.findByRole('button', { name: /Export Audit Log \(Not in V1\)/ });
-    expect((button as HTMLButtonElement).disabled).toBe(true);
-    fireEvent.click(button);
+    expect(await screen.findByText('System Audit Logs')).toBeTruthy();
+    expect(screen.queryByRole('button', { name: /Export Audit Log/ })).toBeNull();
     expect(calls.some(c => /export/i.test(c.url))).toBe(false);
   });
 
@@ -344,3 +393,30 @@ describe('PR #8 re-audit A2: the screen follows the server idle rule', () => {
   });
 });
 
+
+
+test('MS-002 billing uses the saved rows and distinguishes empty history from a failed load', async () => {
+  let mode: 'paid' | 'empty' | 'error' = 'paid';
+  install(url => {
+    if (url.includes('/billing/subscription')) return json({plans: [], plan_id: null, payment_card: null});
+    if (url.includes('/billing/invoices')) {
+      if (mode === 'error') return json({detail: 'Unavailable'}, 503);
+      return json(mode === 'paid' ? [{id: 'test-invoice', amount: 17.5, currency: 'USD', date: 'Nov 28, 2026', status: 'Pending'}] : []);
+    }
+    return json({});
+  });
+  const view = render(<SettingsView activeMenuProp="billing" billingView billingManage />);
+  expect(await screen.findByText('test-invoice')).toBeTruthy();
+  expect(screen.getByText('Pending')).toBeTruthy();
+  expect(screen.queryByText('Paid')).toBeNull();
+  mode = 'empty';
+  view.rerender(<SettingsView activeMenuProp="general" billingView billingManage />);
+  view.rerender(<SettingsView activeMenuProp="billing" billingView billingManage />);
+  expect(await screen.findByText('No invoices yet.')).toBeTruthy();
+  expect(screen.queryByText('test-invoice')).toBeNull();
+  mode = 'error';
+  view.rerender(<SettingsView activeMenuProp="general" billingView billingManage />);
+  view.rerender(<SettingsView activeMenuProp="billing" billingView billingManage />);
+  expect(await screen.findByText('Billing information could not be loaded.')).toBeTruthy();
+  expect(screen.queryByText('No invoices yet.')).toBeNull();
+});

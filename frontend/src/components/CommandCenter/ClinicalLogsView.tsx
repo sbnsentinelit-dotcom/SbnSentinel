@@ -6,7 +6,7 @@ import { fetchWithAuth } from '@/utils/fetchWithAuth';
 import { formatMoney } from '@/utils/currency';
 import { FileText, Search, Filter, Download, CheckCircle2, FileSignature, Receipt, CreditCard, ChevronLeft, ChevronRight, AlertTriangle, ShieldCheck, ShieldAlert, Check, Sparkles, Info, Printer, Plus, X, FileSpreadsheet, Users } from 'lucide-react';
 
-export const ClinicalLogsView: React.FC = () => {
+export const ClinicalLogsView: React.FC<{ canSeed?: boolean; canExport?: boolean }> = ({ canSeed, canExport }) => {
   const [activeBillId, setActiveBillId] = useState<string | null>(null);
   const [processing, setProcessing] = useState(false);
   const [selectedPatientInsurance, setSelectedPatientInsurance] = useState<any | null>(null);
@@ -144,7 +144,15 @@ export const ClinicalLogsView: React.FC = () => {
   const encounterCharge = activeEncounter?.billing_amount ?? activeEncounter?.amount;
 
   // Export all logs helper
-  const handleExportAllLogs = () => {
+  const handleExportAllLogs = async () => {
+    try {
+      const response = await fetchWithAuth('/api/v1/auth/permissions');
+      const access = await response.json();
+      if (!response.ok || !access.permissions?.includes('encounters.export_encounters')) throw new Error();
+    } catch {
+      showToast('Export permission could not be confirmed.', 'error');
+      return;
+    }
     const headers = ['Encounter ID', 'Patient', 'Provider', 'Date', 'Diagnosis', 'Type', 'Status', 'Billing Status', 'Copay ($)', 'Prescribed Medications'];
     const rows = encounters.map(e => [
       e.id,
@@ -155,7 +163,7 @@ export const ClinicalLogsView: React.FC = () => {
       e.type,
       e.status,
       e.billing_status,
-      e.copay || 30.00,
+      e.copay ?? '',
       e.medications || 'None'
     ]);
 
@@ -657,12 +665,12 @@ export const ClinicalLogsView: React.FC = () => {
           <button className="flex items-center justify-center gap-2 bg-white/5 border border-white/10 text-white font-bold text-xs px-4 py-2.5 rounded-[16px] premium-shadow whitespace-nowrap shrink-0 hover:bg-white/5 transition-colors">
             <Filter className="w-4 h-4 text-white/70" /> Filter
           </button>
-          <button
+          {canExport && <button
             onClick={handleExportAllLogs}
             className="flex items-center justify-center gap-2 bg-white/5 border border-white/10 text-white font-bold text-xs px-4 py-2.5 rounded-[16px] premium-shadow whitespace-nowrap shrink-0 hover:bg-white/5 transition-colors"
           >
             <Download className="w-4 h-4 text-white/70" /> Export Logs
-          </button>
+          </button>}
           <button
             onClick={() => setShowAddModal(true)}
             className="flex items-center justify-center gap-2 bg-[var(--color-surface-raised)] hover:bg-[var(--color-surface)] text-white font-bold text-xs px-4 py-2.5 rounded-[16px] whitespace-nowrap shrink-0 premium-shadow transition-all hover:scale-105 active:scale-95"
@@ -695,14 +703,14 @@ export const ClinicalLogsView: React.FC = () => {
                   <tr>
                     <td colSpan={5} className="py-12 text-center">
                       <p className="text-sm text-white/50 font-bold mb-3">No clinical records found.</p>
-                      <button
+                      {canSeed && <button
                         onClick={handleManualSeed}
                         disabled={isSeeding}
                         className="inline-flex items-center gap-2 px-4 py-2.5 bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 text-white text-xs font-bold rounded-[12px] shadow-lg transition-all active:scale-95 cursor-pointer disabled:opacity-50"
                       >
                         <Sparkles className="w-4 h-4" />
                         {isSeeding ? "Syncing UAE Clinical Records..." : "Load UAE Clinic Dataset"}
-                      </button>
+                      </button>}
                     </td>
                   </tr>
                 ) : null}

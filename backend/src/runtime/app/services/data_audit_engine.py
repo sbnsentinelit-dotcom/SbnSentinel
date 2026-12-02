@@ -61,6 +61,13 @@ class DataAuditEngine:
                     event,
                     'priority_score',
                     None))
+            if db_signal.clinic_id and db_signal.org_id:
+                from app.services.clinic_lifecycle import require_active_clinic
+                from app.services.clinic_delivery import queue_staff_alert
+                clinic = require_active_clinic(db, db_signal.clinic_id, lock=True)
+                if clinic.org_id != db_signal.org_id:
+                    raise ValueError("Clinic does not belong to the signal organization")
+                queue_staff_alert(db, clinic, db_signal.id)
             db.add(db_signal)
             if should_close:
                 db.commit()

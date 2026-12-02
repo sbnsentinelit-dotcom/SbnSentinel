@@ -16,13 +16,13 @@ const BACKEND = process.env.NEXT_PUBLIC_BACKEND_URL || '';
 
 interface IntelligenceViewProps {
   /** Opens the governed review for a signal, where the decision and action are recorded. */
+  canViewDiagnostics?: boolean;
   onExecute?: (signalId: string) => void;
 }
 
-export const IntelligenceView: React.FC<IntelligenceViewProps> = ({ onExecute }) => {
+export const IntelligenceView: React.FC<IntelligenceViewProps> = ({ canViewDiagnostics = false, onExecute }) => {
   const dispatch = useDispatch<any>();
-  // Readiness checks from /health/ready: passed / total. null = not loaded or unavailable.
-  const [health, setHealth] = useState<{ passed: number; total: number } | null>(null);
+  const [health, setHealth] = useState<{ ready: boolean; passed?: number; total?: number } | null>(null);
   const [connectors, setConnectors] = useState<{ healthy: number; total: number } | null>(null);
 
   useEffect(() => {
@@ -31,12 +31,17 @@ export const IntelligenceView: React.FC<IntelligenceViewProps> = ({ onExecute })
 
   useEffect(() => {
     let cancelled = false;
-    fetchWithAuth(`${BACKEND}/api/v1/health/ready`)
+    setHealth(null);
+    fetchWithAuth(`${BACKEND}/api/v1/health/${canViewDiagnostics ? 'ready' : 'session-ready'}`)
       .then(async (res) => {
         const body = await res.json().catch(() => ({}));
+        if (!canViewDiagnostics) {
+          if (!cancelled && typeof body.ready === 'boolean') setHealth({ ready: body.ready });
+          return;
+        }
         const checks: Record<string, boolean> = body?.checks || body?.detail?.checks || {};
         const total = Object.keys(checks).length;
-        if (!cancelled && total > 0) setHealth({ passed: Object.values(checks).filter(Boolean).length, total });
+        if (!cancelled && total > 0) setHealth({ ready: Object.values(checks).every(Boolean), passed: Object.values(checks).filter(Boolean).length, total });
       })
       .catch(() => { if (!cancelled) setHealth(null); });
     fetchWithAuth(`${BACKEND}/api/v1/reality/health`)
@@ -47,12 +52,13 @@ export const IntelligenceView: React.FC<IntelligenceViewProps> = ({ onExecute })
       })
       .catch(() => { if (!cancelled) setConnectors(null); });
     return () => { cancelled = true; };
-  }, []);
+  }, [canViewDiagnostics]);
 
   // Readiness of the backend (checks passed), separate from connector state and data freshness.
-  const healthAllPass = !!health && health.passed === health.total;
+  const healthAllPass = health?.ready === true;
   const healthText = health === null
     ? 'Readiness checks: Unavailable'
+    : health.total === undefined ? (health.ready ? 'Service ready' : 'Service unavailable')
     : `Readiness checks passed: ${health.passed}/${health.total}`;
 
   // Card values from the server for the clinic's whole scope (not only the signals loaded here).

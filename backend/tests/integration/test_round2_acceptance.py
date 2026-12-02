@@ -608,7 +608,7 @@ async def test_at27_bulk_replay_restart_safety():
 # AT-28: Versioned Migrations & Error Propagation
 # ============================================================================
 
-def test_at28_versioned_migrations_and_error_propagation():
+def test_at28_versioned_migrations_and_error_propagation(tmp_path, monkeypatch):
     """
     AT-28: Verify:
     - alembic heads = exactly one head
@@ -627,17 +627,21 @@ def test_at28_versioned_migrations_and_error_propagation():
     script = ScriptDirectory.from_config(alembic_cfg)
     heads = script.get_heads()
     assert len(heads) == 1, f"Expected exactly 1 Alembic head, got: {heads}"
-    assert heads[0] in ["f21_f25_constraints", "cp08_recommendation_fields", "g3_connector_authority", "g5_durable_ingestion", "g8_financial_reporting", "p5_patient_flow_events", "p6_review_roster", "p7_waiting_room_evidence", "r1_ms001_foundation", "r2_ms001_ownership", "r3_ms001_closeout", "r4_ms001_audit_recovery", "r5_ms001_sync_and_sources"]
+    assert heads[0] == "r16_ms002_workbook"
 
-    # 1. Upgrading existing DB is idempotent and succeeds without error
+    # Use a dedicated versioned database; data from earlier tests is not an approved legacy profile.
+    from app.db import database
+    url = "sqlite:///" + (tmp_path / "at28.sqlite").as_posix()
+    monkeypatch.setattr(database, "SQLALCHEMY_DATABASE_URL", url)
+    command.upgrade(alembic_cfg, "p7_waiting_room_evidence")
     command.upgrade(alembic_cfg, "heads")
-
-    # 2. Verify inspection pattern prevents duplicates without bare try/except pass
-    with SessionLocal() as db:
-        bind = db.get_bind()
-        inspector = sa.inspect(bind)
-        ucs = {c["name"] for c in inspector.get_unique_constraints("evidence_repository")}
+    command.upgrade(alembic_cfg, "heads")
+    engine = sa.create_engine(url)
+    try:
+        ucs = {c["name"] for c in sa.inspect(engine).get_unique_constraints("evidence_repository")}
         assert "uq_evidence_source_fact" in ucs
+    finally:
+        engine.dispose()
 
 
 # ============================================================================

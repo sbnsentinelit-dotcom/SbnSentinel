@@ -82,6 +82,9 @@ def test_a023_organization_clinic_scope_enforcement():
         org_id="ORG-A",
         is_active=True
     )
+    from matrix_accounts import assigned_user
+    for org_id in ("ORG-A", "ORG-B"):
+        assigned_user(org=org_id)
     clinic_a1 = ClinicModel(id=f"CLN-A1-{uid}", org_id="ORG-A", name="Clinic A1", status="Active")
     clinic_a2 = ClinicModel(id=f"CLN-A2-{uid}", org_id="ORG-A", name="Clinic A2", status="Active")
     clinic_b = ClinicModel(id=f"CLN-B-{uid}", org_id="ORG-B", name="Clinic B", status="Active")
@@ -554,8 +557,8 @@ def test_a026_readiness_gate_positive_and_negative(monkeypatch):
         res_un = client.post("/api/v1/auth/login", json={"email": unassigned_email, "password": "Test@123"})
         token_un = res_un.json()["access_token"]
         ready_un = client.get("/api/v1/health/ready", headers={"Authorization": f"Bearer {token_un}"})
-        assert ready_un.status_code == 503
-        assert ready_un.json()["detail"]["checks"]["role"] is False
+        assert ready_un.status_code == 403
+        assert ready_un.json()["detail"] == "Access denied"
 
         # Negative case: unauthenticated request -> 401
         ready_no_auth = client.get("/api/v1/health/ready")

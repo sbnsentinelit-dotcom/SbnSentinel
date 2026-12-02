@@ -1,3 +1,4 @@
+from matrix_accounts import assigned_user
 import pytest
 from fastapi.testclient import TestClient
 import uuid
@@ -58,16 +59,10 @@ def setup_db():
 
 @pytest.fixture(scope="function")
 def mock_admin():
-    class MockAdmin:
-        org_id = "SYSTEM_GLOBAL"
-        clinic_id = None
-        id = "admin123"
-        role = "System Administrator"
-        is_active = True
-    app.dependency_overrides[get_current_user] = lambda: MockAdmin()
+    app.dependency_overrides[get_current_user] = lambda: assigned_user("Organization Administrator", "org_123")
 
     governance_registry.register_authority_config(AuthorityConfiguration(
-        role="System Administrator",
+        role="Organization Administrator",
         allowed_decisions=[DecisionType.APPROVED, DecisionType.REJECTED],
         can_override=True,
         requires_reason_for=[DecisionType.REJECTED]
@@ -214,14 +209,5 @@ def test_d6_real_pipeline_target_propagation_negative(setup_db, mock_admin):
         "reason": "Proceed"
     }
     decision_resp = client.post("/api/v1/decisions/", json=decision_payload)
-    assert decision_resp.status_code == 200
-    decision_id = decision_resp.json().get("decision_id")
-
-    # D6 Lifecycle Verification
-    lifecycle_resp = client.get(f"/api/v1/actions/lifecycle/{decision_id}")
-    assert lifecycle_resp.status_code == 200
-    lifecycle = lifecycle_resp.json()
-
-    # Since there is no explicit target -> intended_target_reference is null -> can_create is false
-    assert lifecycle["can_create"] is False
-    assert len(lifecycle["creation"]["permitted_targets"]) == 0
+    assert decision_resp.status_code == 404
+    assert not db.query(HumanDecisionModel).filter_by(recommendation_id=recommendation.recommendation_id).first()

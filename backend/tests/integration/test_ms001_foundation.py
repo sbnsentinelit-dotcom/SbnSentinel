@@ -54,6 +54,18 @@ def _tag():
     return uuid.uuid4().hex[:8]
 
 
+def org_profile(name, **changes):
+    return {"name": name, "legal_name": "QA Legal Group", "display_name": name, "organization_code": "QA-" + _tag().upper(),
+            "contact_person": "QA Contact", "contact_email": "contact@example.org", "contact_phone": "+971501234567",
+            "country": "AE", "time_zone": "Asia/Dubai", "status": "Active", **changes}
+
+
+def clinic_profile(org_id, name, **changes):
+    return {"org_id": org_id, "name": name, "code": "QA-" + _tag().upper(), "email": "clinic@example.org",
+            "phone": "+971501234567", "address": "QA Street", "city": "Dubai", "state": "Dubai",
+            "country": "AE", "zip_code": "QA01", "postal_code_verified": True, "time_zone": "Asia/Dubai", "status": "Active", **changes}
+
+
 def _db_user(email, role, org_id=None, clinic_id=None, active=True):
     db = SessionLocal()
     try:
@@ -111,7 +123,7 @@ def two_orgs(platform):
     out = {}
     for key in ("A", "B"):
         t = _tag()
-        org = client.post(f"{API}/organizations", headers=platform, json={"name": f"Org {key} {t}"})
+        org = client.post(f"{API}/organizations", headers=platform, json=org_profile(f"Org {key} {t}"))
         assert org.status_code == 201, org.text
         org_id = org.json()["id"]
         admin = f"admin{key.lower()}-{t}@sentinel-test.com"
@@ -119,7 +131,7 @@ def two_orgs(platform):
         h = _h(admin)
         clinics = []
         for n in (1, 2):
-            c = client.post(f"{API}/clinics/", headers=h, json={"name": f"Clinic {key}{n} {t}", "address": f"Street {n}"})
+            c = client.post(f"{API}/clinics/", headers=h, json=clinic_profile(org_id, f"Clinic {key}{n} {t}", address=f"Street {n}"))
             assert c.status_code == 201, c.text
             clinics.append(c.json()["id"])
         out[key] = {"org": org_id, "admin": admin, "h": h, "clinics": clinics}
@@ -186,8 +198,8 @@ def test_clinic_roles_see_only_their_own_clinic(two_orgs):
 
 def test_platform_administrator_manages_the_organization_lifecycle(platform):
     name = f"Lifecycle Org {_tag()}"
-    org = client.post(f"{API}/organizations", headers=platform, json={"name": name}).json()
-    assert client.post(f"{API}/organizations", headers=platform, json={"name": name.upper()}).status_code == 409
+    org = client.post(f"{API}/organizations", headers=platform, json=org_profile(name)).json()
+    assert client.post(f"{API}/organizations", headers=platform, json=org_profile(name.upper())).status_code == 409
     upd = client.patch(f"{API}/organizations/{org['id']}", headers=platform, json={"name": name + " Renamed"})
     assert upd.json()["name"] == name + " Renamed"
 
@@ -215,7 +227,7 @@ def test_org_admin_creates_edits_and_deactivates_a_clinic(two_orgs):
     off = client.post(f"{API}/clinics/{cid}/status", headers=a["h"], json={"status": "Inactive"})
     assert off.json()["status"] == "Inactive" and off.json()["deactivated_at"]
     assert client.get(f"{API}/clinics/{cid}", headers=a["h"]).json()["status"] == "Inactive"   # persisted
-    dup = client.post(f"{API}/clinics/", headers=a["h"], json={"name": upd.json()["name"]})
+    dup = client.post(f"{API}/clinics/", headers=a["h"], json=clinic_profile(a["org"], upd.json()["name"]))
     assert dup.status_code == 409
     for action in ("CLINIC_CREATED", "CLINIC_UPDATED", "CLINIC_DEACTIVATED"):
         assert _audit(action, clinic_id=cid), action

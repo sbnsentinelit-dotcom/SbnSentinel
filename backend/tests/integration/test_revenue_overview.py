@@ -9,6 +9,7 @@ import io
 import uuid
 from datetime import date, timedelta
 
+from matrix_accounts import assigned_user
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
@@ -20,7 +21,7 @@ from app.main import app
 from app.models.encounter import EncounterModel
 from app.models.financial_reporting import FinancialPaymentReceiptModel
 from app.models.signal import SignalModel
-from app.models.user import User, UserRole
+from app.models.user import UserRole
 from app.services import revenue_overview as rev
 from app.services.revenue_intelligence_engine import SLOT_DEPENDENCY, dependency_for_signal, revenue_fields
 
@@ -41,7 +42,14 @@ def _enc(clinic, day, status, amount, n=[0]):
 def clinic():
     clinic_id = f"REV-{uuid.uuid4().hex[:8]}"
     from app.models.clinic import ClinicModel
+    from app.models.organization import OrganizationModel
     with SessionLocal() as owner_db:
+        if not owner_db.get(OrganizationModel, "ORG-REV"):
+            owner_db.add(OrganizationModel(id="ORG-REV", name="Revenue fixture", status="Active", organization_code="QA-REV",
+                                           legal_name="QA Revenue", display_name="QA Revenue", country="AE",
+                                           time_zone="Asia/Dubai", contact_person="QA Contact",
+                                           contact_email="qa@example.org", contact_phone="+971500000001"))
+            owner_db.flush()
         owner_db.add(ClinicModel(id=clinic_id, name="Fixture clinic", org_id="ORG-REV"))
         owner_db.commit()
     yield clinic_id
@@ -153,8 +161,7 @@ def test_percentages_always_add_up_to_100():
 
 def _login(clinic_id):
     def user():
-        return User(id=1, email="manager@test.local", role=UserRole.CLINIC_MANAGER.value, org_id="ORG-REV",
-                    clinic_id=clinic_id, is_active=True, hashed_password="x")
+        return assigned_user(UserRole.CLINIC_MANAGER.value, "ORG-REV", clinic_id)
     app.dependency_overrides[get_current_user] = user
 
 

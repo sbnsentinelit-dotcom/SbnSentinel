@@ -1,4 +1,6 @@
-from fastapi import APIRouter, HTTPException, Depends, status
+from app.core.authorization_errors import AuthorizationRefusal, scoped_lookup_error
+from app.api.permissions import PermissionRouter
+from fastapi import HTTPException, Depends, status
 from sqlalchemy.orm import Session
 from typing import List, Dict, Any, Optional
 from datetime import datetime, timedelta
@@ -20,7 +22,7 @@ from app.integrations.core.source_authority import (
 )
 
 
-router = APIRouter()
+router = PermissionRouter()
 
 
 def seed_default_connectors(db: Session):
@@ -63,7 +65,7 @@ def _scope_query(db: Session, actor):
 def _in_scope(db: Session, actor, connector_id: str) -> ConnectorModel:
     connector = _scope_query(db, actor).filter(ConnectorModel.id == connector_id).first()
     if not connector:
-        raise HTTPException(status_code=404, detail="Connector not found")
+        raise scoped_lookup_error(db, ConnectorModel.id, connector_id)
     return connector
 
 
@@ -74,7 +76,7 @@ def _clinic_for_connector(db: Session, actor, requested):
     if role_of(actor) in CLINIC_BOUND:
         own = require_clinic(actor, db)
         if requested and requested != own:
-            raise HTTPException(status_code=403, detail="Cross-scope access denied")
+            raise AuthorizationRefusal(status_code=403, detail="Cross-scope access denied")
         return own
     if requested and requested != "default":
         return clinic_for(db, actor, requested).id
@@ -326,6 +328,8 @@ async def _run_sync(db: Session, c: ConnectorModel, actor, operation_id: Optiona
     """One recorded sync run for a connection: started, finished, status, imported count or failure.
     A successful run also records the import it brought in."""
     from app.models.integration_evidence import ConnectorSyncRunModel, DataImportModel
+    from app.services.clinic_lifecycle import require_active_clinic
+    require_active_clinic(db, c.clinic_id, lock=True)
     run = ConnectorSyncRunModel(connector_id=c.id, clinic_id=c.clinic_id, started_at=datetime.utcnow(),
                                 status="running", requested_by=getattr(actor, "email", None),
                                 operation_id=operation_id)
@@ -335,6 +339,10 @@ async def _run_sync(db: Session, c: ConnectorModel, actor, operation_id: Optiona
         result = await connector_manager.sync_connector(c.id)
     except Exception:
         result = {"status": "Failed", "error": "The provider sync did not complete"}
+    try:
+        require_active_clinic(db, c.clinic_id, lock=True)
+    except HTTPException as refusal:
+        result = {"status": "Failed", "error": refusal.detail}
     db.refresh(run)
     run.finished_at = datetime.utcnow()
     if not isinstance(result, dict):

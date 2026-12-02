@@ -322,7 +322,9 @@ class SimulationEngine:
             await asyncio.sleep(20)
             db = SessionLocal()
             try:
-                for (clinic_id,) in db.query(ClinicModel.id).all():
+                from app.models.organization import OrganizationModel
+                active = db.query(ClinicModel.id).join(OrganizationModel, OrganizationModel.id == ClinicModel.org_id)
+                for (clinic_id,) in active.filter(ClinicModel.status == "Active", OrganizationModel.status == "Active").all():
                     sync_generated_events(db, clinic_id, days=1)
             except Exception as e:
                 import logging

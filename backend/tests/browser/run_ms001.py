@@ -62,7 +62,7 @@ def run_policy(minutes, node, tmp, stack):
         "from app.models.organization import OrganizationModel\n"
         "from app.models.user import User\n"
         "with SessionLocal() as session:\n"
-        "    session.add(OrganizationModel(id='AUDIT', name='Browser fixture', status='Active'))\n"
+        "    session.add(OrganizationModel(id='AUDIT', name='Browser fixture', status='Active', organization_code='BROWSER', legal_name='Browser QA', display_name='Browser QA', country='AE', time_zone='Asia/Dubai', contact_person='Browser QA', contact_email='qa@example.org', contact_phone='+971500000001'))\n"
         f"    for tag, role in {USERS!r}:\n"
         "        session.add(User(email=tag + '@audit.example.org', full_name=tag.title() + ' Reviewer',\n"
         "                         hashed_password=get_password_hash(os.environ['AUDIT_PW']), is_active=True,\n"

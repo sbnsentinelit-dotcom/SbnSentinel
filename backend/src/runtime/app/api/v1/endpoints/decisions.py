@@ -1,15 +1,17 @@
 import logging
-from fastapi import APIRouter, HTTPException, Depends
+from app.api.permissions import PermissionRouter
+from fastapi import HTTPException, Depends
 from pydantic import BaseModel
 from typing import Optional, Any
 from sqlalchemy.orm import Session
 from app.services.human_decision_engine import human_decision_engine
 from app.services.governance_registry import governance_registry
 from app.api.deps import get_current_user, get_db
+from app.api.case_scope import recommendation_clinic
 from app.models.governance_storage import RuleEvaluationModel, RecommendationModel, HumanDecisionModel
 
 logger = logging.getLogger(__name__)
-router = APIRouter()
+router = PermissionRouter()
 
 
 class DecisionRequest(BaseModel):
@@ -28,31 +30,12 @@ async def record_human_decision(
     SESR-005: Record a Governed Human Decision.
     Authority is extracted from current_user, not the request payload (ADG-023).
     """
-    if current_user.role != "System Administrator":
-        if not current_user.org_id or not current_user.clinic_id:
-            raise HTTPException(status_code=403, detail="Missing authoritative organization or clinic ownership")
-
     # Authoritative Recommendation validation (F-03 scope)
     rec = db.query(RecommendationModel).filter(RecommendationModel.recommendation_id == request.recommendation_id).first()
     if not rec:
         raise HTTPException(status_code=404, detail="Recommendation not found")
 
-    # Scope verification: The user must own the journey/signal.
-    if current_user.role != "System Administrator":
-        from app.models.signal import SignalModel
-        signals_in_org = db.query(SignalModel).filter(
-            SignalModel.org_id == current_user.org_id,
-            SignalModel.clinic_id == current_user.clinic_id
-        ).all()
-        has_access = False
-        for s in signals_in_org:
-            m = s.metadata_data or {}
-            jid = m.get("correlation_id") or m.get("pipeline_event_id")
-            if jid == rec.journey_id or s.id == rec.intended_target_reference:
-                has_access = True
-                break
-        if not has_access:
-            raise HTTPException(status_code=403, detail="Recommendation out of organizational scope")
+    recommendation_clinic(db, current_user, rec)
 
     result = human_decision_engine.record_decision(
         actor_id=str(current_user.id),
@@ -94,6 +77,10 @@ async def get_recommendation_review(
     from app.api.deps import get_signal_for_actor
     signal = get_signal_for_actor(db, current_user, signal_id)
 
+    from app.models.user import UserRole
+    if current_user.role == UserRole.READ_ONLY_AUDITOR.value:
+        return {"object_ref": {"object_type": "Signal", "object_id": signal_id},
+                "technical_state": "available", "authority": {"state": "NOT_AUTHORIZED", "allowed_decisions": []}}
     unavailable_resp = {
         "object_ref": {"object_type": "Signal", "object_id": signal_id},
         "journey_id": None,
@@ -167,7 +154,12 @@ async def get_recommendation_review(
     role = getattr(current_user, "role", None)
     auth_config = None
 
-    if not role or role in ("UNKNOWN", "Unknown", ""):
+    from app.api.permissions import effective_permissions
+    if "decisions.record_human_decision" not in effective_permissions(db, current_user):
+        authority_state = "NOT_AUTHORIZED"
+        allowed_decisions = []
+        eligibility = authoritative_rec.status
+    elif not role or role in ("UNKNOWN", "Unknown", ""):
         authority_state = "AUTHORITY_UNKNOWN"
         allowed_decisions = []
         eligibility = "ELIGIBLE" if is_active else authoritative_rec.status

@@ -5,6 +5,7 @@ the recorded staff actions (Production Check 05, tests 1 and 7, and the clinic s
 import uuid
 from datetime import datetime, timedelta
 
+from matrix_accounts import assigned_user
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
@@ -17,7 +18,7 @@ from app.models.encounter import EncounterModel
 from app.models.patient_flow import (
     ARRIVED, CONSULT_START, READY, ClinicRoomModel, PatientFlowActionModel, VisitEventModel,
 )
-from app.models.user import User, UserRole
+from app.models.user import UserRole
 from app.services import workbook_dataset
 from app.services.patient_flow_service import ensure_rooms, snapshot
 from app.services.visit_generator import plan_day, sync_generated_events
@@ -85,18 +86,24 @@ def test_generator_plan_is_deterministic_and_uses_workbook_people():
 @pytest.fixture
 def clinic():
     clinic_id = f"CLINIC-PF-{uuid.uuid4().hex[:6]}"
-    db = SessionLocal()
-    ensure_rooms(db, clinic_id)
-    db.commit()
-    db.close()
+    from test_ms001_foundation import org_profile, clinic_profile
+    from app.models.organization import OrganizationModel
     from app.models.clinic import ClinicModel
     with SessionLocal() as owner_db:
-        owner_db.add(ClinicModel(id=clinic_id, name="Fixture clinic", org_id="ORG-PF"))
+        if not owner_db.get(OrganizationModel, "ORG-PF"):
+            owner_db.add(OrganizationModel(id="ORG-PF", **org_profile("Patient Flow QA")))
+            owner_db.flush()
+        fields = clinic_profile("ORG-PF", "Fixture " + clinic_id)
+        fields.pop("postal_code_verified")
+        owner_db.add(ClinicModel(id=clinic_id, postal_verified_by="synthetic-owner", **fields))
+        owner_db.flush()
+        ensure_rooms(owner_db, clinic_id)
         owner_db.commit()
     yield clinic_id
     app.dependency_overrides.clear()
     db = SessionLocal()
-    for model in (VisitEventModel, PatientFlowActionModel, ClinicRoomModel, EncounterModel):
+    from app.models.clinic import ClinicDelivery, PatientDelayContact
+    for model in (ClinicDelivery, PatientDelayContact, VisitEventModel, PatientFlowActionModel, ClinicRoomModel, EncounterModel):
         db.query(model).filter(model.clinic_id == clinic_id).delete()
     db.query(ClinicModel).filter_by(id=clinic_id).delete()
     db.commit()
@@ -105,8 +112,7 @@ def clinic():
 
 def _login(clinic_id, role=UserRole.FRONT_DESK.value):
     def user():
-        return User(id=1, email="frontdesk@test.local", role=role, org_id="ORG-PF", clinic_id=clinic_id,
-                    is_active=True, hashed_password="x")
+        return assigned_user(role, "ORG-PF", clinic_id, "frontdesk@test.local")
     app.dependency_overrides[get_current_user] = user
 
 
@@ -208,7 +214,7 @@ def test_staff_reports_are_recorded_as_events_and_delayed_is_calculated(clinic):
     assert journey["current_stage"] == "Consultation" and journey["stage_sources"]["Consultation"] == "manual"
 
 
-def test_suggestion_approval_sends_once_and_never_moves_the_patient(clinic):
+def test_unverified_suggestion_is_blocked_once_and_never_moves_the_patient(clinic):
     db = SessionLocal()
     _add(db, clinic, "C1", ARRIVED, 60, name="Hassan Ali", ref="PAT20260003")
     _add(db, clinic, "C1", CONSULT_START, 35, room="Room 1", name="Hassan Ali", ref="PAT20260003")
@@ -221,7 +227,9 @@ def test_suggestion_approval_sends_once_and_never_moves_the_patient(clinic):
     assert late["visit_id"] == "N1" and "running 15 mins late" in late["text"]
     first = client.post(f"/api/v1/patient-flow/suggestions/{late['id']}/approve", json={}).json()
     again = client.post(f"/api/v1/patient-flow/suggestions/{late['id']}/approve", json={}).json()
-    assert first["action_id"] == again["action_id"] and first["status"] == "SENT" and first["receipt_ref"]
+    assert first["action_id"] == again["action_id"] and first["status"] == "BLOCKED" and first["receipt_ref"] is None
+    conflict = client.post(f"/api/v1/patient-flow/suggestions/{late['id']}/dismiss", json={})
+    assert conflict.status_code == 409 and "receipt_ref" not in conflict.json()
     after = client.get("/api/v1/patient-flow").json()
     assert all(s["id"] != late["id"] for s in after["suggestions"])
     assert next(r for r in after["queue"] if r["id"] == "N1")["status"] == "Waiting"
@@ -238,6 +246,11 @@ def test_call_is_recorded_once_per_key_and_rooms_are_checked(clinic):
     a = client.post("/api/v1/patient-flow/visits/W1/call", json=key).json()
     b = client.post("/api/v1/patient-flow/visits/W1/call", json=key).json()
     assert a["action_id"] == b["action_id"] and a["status"] in ("COMPLETED", "NO_ANSWER") and a["receipt_ref"]
+    changed = client.post("/api/v1/patient-flow/visits/W2/call", json=key)
+    assert changed.status_code == 409 and "receipt_ref" not in changed.json()
+    invalid = client.post("/api/v1/patient-flow/visits/W1/call", json={**key, "message": "changed"})
+    assert invalid.status_code == 422 and "receipt_ref" not in invalid.json()
+
     assert client.post("/api/v1/patient-flow/visits/W1/room", json={"room": "Room 2"}).status_code == 200
     taken = client.post("/api/v1/patient-flow/visits/W2/room", json={"room": "Room 2"})
     assert taken.status_code == 409 and "occupied" in taken.json()["detail"]
@@ -247,7 +260,7 @@ def test_call_is_recorded_once_per_key_and_rooms_are_checked(clinic):
 
 def test_clinic_scope_is_enforced(clinic):
     _login(clinic)
-    assert client.get("/api/v1/patient-flow?clinic_id=OTHER-CLINIC").status_code == 403
+    assert client.get("/api/v1/patient-flow?clinic_id=OTHER-CLINIC").status_code == 404
     _login(None)
     assert client.get("/api/v1/patient-flow").status_code == 403
     _login(clinic, role=UserRole.READ_ONLY_AUDITOR.value)
@@ -256,11 +269,20 @@ def test_clinic_scope_is_enforced(clinic):
 
 
 # ---------------------------------------------------------------- waiting-room review (Stress Test 3)
-def test_waiting_room_case_on_the_live_screen(clinic):
+def test_waiting_room_case_on_the_live_screen(clinic, monkeypatch):
     from app.models.patient_flow import NURSING_DONE
     from app.services import waiting_room_case as case
     from app.services.patient_flow_service import record_feed_heartbeat
-    now = datetime.utcnow().replace(second=0, microsecond=0)
+    from app.services import patient_flow_service
+
+    class ClinicMorning(datetime):
+        @classmethod
+        def utcnow(cls):
+            return cls(2026, 11, 10, 6, 45)  # 10:45 in Asia/Dubai
+
+    monkeypatch.setattr(case, "datetime", ClinicMorning)
+    monkeypatch.setattr(patient_flow_service, "datetime", ClinicMorning)
+    now = ClinicMorning.utcnow()
     db = SessionLocal()
     try:
         ids = case.record_case(db, clinic, now - timedelta(minutes=45), now)
@@ -278,7 +300,7 @@ def test_waiting_room_case_on_the_live_screen(clinic):
         for y in ids:
             if x < y and spans[x][0] < spans[y][1] and spans[y][0] < spans[x][1]:
                 assert spans[x][2] != spans[y][2] and spans[x][3] != spans[y][3]
-    record_feed_heartbeat(clinic, datetime.utcnow())
+    record_feed_heartbeat(clinic, now)
     _login(clinic)
 
     def screen():
@@ -356,3 +378,51 @@ def test_generated_day_is_consistent_with_the_waiting_room_rule(clinic):
             # A waiting patient can have a handoff that is sent, accepted by the consultation team (the
             # patient has not moved yet) or unconfirmed; which one depends on the time the day is read.
             assert row["handoff"] in ("Sent, acceptance pending", "Accepted", "Unconfirmed")
+
+
+def test_equal_parallel_calls_commit_one_receipt(clinic, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+    from app.services import patient_flow_service as flow
+    _login(clinic)
+    # Resolve the synthetic fixture's organization before the two independent DB transactions.
+    assert client.get("/api/v1/patient-flow").status_code == 200
+    with SessionLocal() as db:
+        _add(db, clinic, "parallel-visit", ARRIVED, 2)
+        db.commit()
+    barrier = Barrier(2)
+    store = flow._store_action
+
+    def together(db, **fields):
+        barrier.wait(timeout=8)
+        return store(db, **fields)
+
+    monkeypatch.setattr(flow, "_store_action", together)
+
+    def send(_):
+        with SessionLocal() as db:
+            return flow.call_patient(db, clinic, "parallel-visit", "fixture", "parallel-key")
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first, second = pool.map(send, range(2))
+    assert first == second and first["receipt_ref"]
+    with SessionLocal() as db:
+        row = db.query(PatientFlowActionModel).filter_by(clinic_id=clinic, idempotency_key="parallel-key").one()
+        assert row.receipt_ref == first["receipt_ref"]
+
+
+def test_today_includes_only_starts_from_clinic_midnight(clinic):
+    # UTC 20:00 is midnight in Dubai. The arrival for the midnight start is on the previous day.
+    midnight = datetime(2026, 11, 10, 20, 0)
+    with SessionLocal() as db:
+        for visit, offset in (("before", -1), ("boundary", 0), ("after", 1)):
+            start = midnight + timedelta(minutes=offset)
+            for kind, timestamp in ((ARRIVED, start - timedelta(minutes=10)), (CONSULT_START, start)):
+                db.add(VisitEventModel(clinic_id=clinic, visit_id=visit, event_key=visit + kind,
+                                       event_type=kind, event_time=timestamp, known_at=timestamp,
+                                       provider=visit, room=visit, source="synthetic"))
+        db.commit()
+        for minutes, expected in ((-1, 1), (0, 1), (1, 2)):
+            summary = snapshot(db, clinic, now=midnight + timedelta(minutes=minutes))["summary"]
+            assert summary["consultations_started"] == summary["average_sample"] == expected
+            assert summary["average_wait_minutes"] == 10

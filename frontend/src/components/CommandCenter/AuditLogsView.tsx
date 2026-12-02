@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { ClipboardList, Search, Filter, ShieldAlert, Download } from 'lucide-react';
+import { ClipboardList, Search, Filter, ShieldAlert } from 'lucide-react';
 import { fetchWithAuth } from '@/utils/fetchWithAuth';
 
 interface AuditLog {
@@ -19,20 +19,23 @@ export const AuditLogsView: React.FC = () => {
   const [searchTerm, setSearchTerm] = useState('');
   const [logTypeFilter, setLogTypeFilter] = useState<'all' | 'audit' | 'telemetry'>('all');
   const [isLoading, setIsLoading] = useState(true);
+  const [loadFailed, setLoadFailed] = useState(false);
 
   useEffect(() => {
     fetchLogs();
   }, []);
 
   const fetchLogs = async () => {
+    setIsLoading(true);
+    setLoadFailed(false);
     try {
       const res = await fetchWithAuth(`${process.env.NEXT_PUBLIC_BACKEND_URL}/api/v1/audit/`);
       if (res.ok) {
         const data = await res.json();
         setLogs(Array.isArray(data) ? [...data].reverse() : []);
       }
-    } catch (err) {
-      console.error('Failed to fetch audit logs:', err);
+    } catch {
+      setLoadFailed(true);
     } finally {
       setIsLoading(false);
     }
@@ -86,19 +89,7 @@ export const AuditLogsView: React.FC = () => {
           </h2>
           <p className="text-white/70 mt-1.5 text-sm font-medium">Immutable, tamper-proof activity logs tracking platform operations, security events, and user logins.</p>
         </div>
-        <div className="flex flex-wrap items-center gap-2 sm:gap-3 w-full md:w-auto">
-          {/* DP-005: audit export is not part of V1. The control stays in place, disabled. */}
-          <button
-            type="button"
-            disabled
-            aria-disabled="true"
-            title="Audit export is not part of V1"
-            className="flex items-center justify-center gap-2 bg-[var(--color-surface-raised)] border border-white/10 text-white/50 font-bold text-xs px-4 py-2.5 rounded-[16px] premium-shadow whitespace-nowrap shrink-0 cursor-not-allowed opacity-60"
-          >
-            <Download className="w-4 h-4" />
-            Export Audit Log (Not in V1)
-          </button>
-        </div>
+        {/* Audit export is not part of V1 (DP-005); the owner chose to remove the control (MS-002 grant matrix Q11). */}
       </div>
 
       <div className="bg-gradient-to-br from-[var(--color-surface-raised)] to-[var(--color-surface)] border border-white/10 rounded-[24px] overflow-hidden p-6 shadow-[0_20px_50px_rgba(46,16,85,0.3)] text-white">
@@ -143,6 +134,10 @@ export const AuditLogsView: React.FC = () => {
                 <tr>
                   <td colSpan={5} className="py-12 text-center text-sm text-white/50">Retrieving secure audit trail...</td>
                 </tr>
+              ) : loadFailed ? (
+                <tr><td colSpan={6} role="alert" className="p-6 text-center">
+                  Audit history could not be loaded. <button className="underline" onClick={fetchLogs}>Retry</button>
+                </td></tr>
               ) : filteredLogs.length > 0 ? (
                 filteredLogs.map((log) => (
                   <tr key={log.id} className="hover:bg-white/5 transition-colors">

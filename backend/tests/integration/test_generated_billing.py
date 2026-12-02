@@ -54,6 +54,8 @@ def test_history_continues_from_the_workbook():
 @pytest.fixture
 def clinic():
     clinic_id = f"BILL-{uuid.uuid4().hex[:8]}"
+    from matrix_accounts import assigned_user
+    assigned_user(org="QA-Billing", clinic=clinic_id)
     yield clinic_id
     db = SessionLocal()
     for model in (VisitEventModel, EncounterModel, ClinicRoomModel, FinancialPaymentReceiptModel):

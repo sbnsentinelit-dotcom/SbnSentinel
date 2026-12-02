@@ -9,7 +9,8 @@ import {
   RevenueOverview, chartGeometry, compactAmount, filenameFrom, periodKey, ringSegments, sparkPath, statusColor,
 } from '@/utils/revenueOverview';
 
-export const RevenueReportsView: React.FC = () => {
+export const RevenueReportsView: React.FC<{financeOrg?: string; canExport?: boolean}> = ({financeOrg = '', canExport = false}) => {
+  const orgQuery = financeOrg ? '&org_id=' + encodeURIComponent(financeOrg) : '';
   const stats = useSelector((state: RootState) => state.signals.stats);
   const events = useSelector((state: RootState) => state.signals.events);
 
@@ -34,14 +35,14 @@ export const RevenueReportsView: React.FC = () => {
   const fetchEncounters = async (page = revenuePage) => {
     try {
       setLoading(true);
-      const res = await fetchWithAuth(`/api/v1/encounters?page=${page}&page_size=${revenuePageSize}&period=${period}${statusQuery}`);
+      const res = await fetchWithAuth(`/api/v1/encounters?page=${page}&page_size=${revenuePageSize}&period=${period}${statusQuery}${orgQuery}`);
       if (res && res.ok) {
         const totalHeader = res.headers.get('X-Total-Count');
         setTotalClaimsCount(totalHeader ? parseInt(totalHeader, 10) : 0);
         const data = await res.json();
         setEncounters(data);
       }
-      const ovRes = await fetchWithAuth(`/api/v1/encounters/revenue-overview?period=${period}`);
+      const ovRes = await fetchWithAuth(`/api/v1/encounters/revenue-overview?period=${period}${orgQuery}`);
       if (ovRes && ovRes.ok) {
         setOverview(await ovRes.json());
       }
@@ -56,7 +57,7 @@ export const RevenueReportsView: React.FC = () => {
     setMounted(true);
     fetchEncounters(revenuePage);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [revenuePage, events.length, period, statusFilter]);
+  }, [revenuePage, events.length, period, statusFilter, orgQuery]);
 
   // Source-truth billing helper: Use actual encounter fields; never invent based on department (HC14)
   const getBillingDetails = (enc: any) => {
@@ -173,10 +174,10 @@ export const RevenueReportsView: React.FC = () => {
             ))}
           </select>
 
-          <button onClick={handleExport} className={`flex items-center gap-2 text-white font-bold text-xs px-4 py-2.5 rounded-[16px] premium-shadow transition-colors ${isExporting ? 'bg-[var(--color-semantic-positive)] hover:bg-[#059669]' : 'bg-[#111827] hover:bg-[#1F2937]'}`}>
+          {canExport && <button onClick={handleExport} className={`flex items-center gap-2 text-white font-bold text-xs px-4 py-2.5 rounded-[16px] premium-shadow transition-colors ${isExporting ? 'bg-[var(--color-semantic-positive)] hover:bg-[#059669]' : 'bg-[#111827] hover:bg-[#1F2937]'}`}>
             {isExporting ? <Check className="w-4 h-4" /> : <Download className="w-4 h-4" />}
             {isExporting ? 'Exported!' : 'Export CSV'}
-          </button>
+          </button>}
         </div>
       </div>
 

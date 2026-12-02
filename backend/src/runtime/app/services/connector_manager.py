@@ -1,3 +1,4 @@
+from fastapi import HTTPException
 from pydantic import BaseModel
 from typing import Literal, Optional, Dict
 import logging
@@ -37,6 +38,9 @@ class ConnectorManager:
             if not db_connector:
                 return {"status": "Failed", "error": "Connector not found"}
 
+            from app.services.clinic_lifecycle import require_active_clinic
+            require_active_clinic(db, db_connector.clinic_id, lock=True)
+
             # Enforce dynamic loading via IntegrationRegistry
             from app.integrations.core.registry import registry
 
@@ -65,6 +69,7 @@ class ConnectorManager:
 
             result = await adapter.sync()
 
+            require_active_clinic(db, db_connector.clinic_id, lock=True)
             # Process result and update lifecycle state
             if result.get("status") == "Success":
                 sste.execute_transition(db_connector, "Connector", "Healthy")
@@ -78,6 +83,9 @@ class ConnectorManager:
             db.commit()
             return result
 
+        except HTTPException as refusal:
+            db.rollback()
+            return {"status": "Failed", "error": refusal.detail}
         except Exception as e:
             self.logger.error(f"Sync failed for connector {connector_id}: {e}")
             if 'db_connector' in locals() and db_connector:

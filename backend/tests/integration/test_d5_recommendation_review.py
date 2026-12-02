@@ -1,3 +1,4 @@
+from matrix_accounts import assigned_user
 import pytest
 from fastapi.testclient import TestClient
 import uuid
@@ -31,17 +32,10 @@ def setup_db():
 def mock_admin():
     from app.api.deps import get_current_user
 
-    class MockAdmin:
-        org_id = "SYSTEM_GLOBAL"
-        clinic_id = None
-        id = "admin123"
-        role = "System Administrator"
-        is_active = True
-
-    app.dependency_overrides[get_current_user] = lambda: MockAdmin()
+    app.dependency_overrides[get_current_user] = lambda: assigned_user("Organization Administrator", "ORG-D5", "CL-D5")
 
     governance_registry.register_authority_config(AuthorityConfiguration(
-        role="System Administrator",
+        role="Organization Administrator",
         allowed_decisions=[DecisionType.APPROVED, DecisionType.REJECTED],
         can_override=True,
         requires_reason_for=[DecisionType.REJECTED]
@@ -62,7 +56,7 @@ def test_d5_recommendation_review_endpoint_exact_match(setup_db, mock_admin):
     sig = SignalModel(
         id=signal_id,
         type="test_signal",
-        org_id="SYSTEM_GLOBAL",
+        org_id="ORG-D5", clinic_id="CL-D5",
         metadata_data={"pipeline_event_id": event_id, "correlation_id": correlation_id}
     )
     db.add(sig)
@@ -141,7 +135,7 @@ def test_d5_recommendation_ambiguity(setup_db, mock_admin):
     signal_id = str(uuid.uuid4())
     correlation_id = str(uuid.uuid4())
 
-    sig = SignalModel(id=signal_id, type="test_signal", org_id="SYSTEM_GLOBAL", metadata_data={"correlation_id": correlation_id})
+    sig = SignalModel(id=signal_id, type="test_signal", org_id="ORG-D5", clinic_id="CL-D5", metadata_data={"correlation_id": correlation_id})
     db.add(sig)
 
     # Add two rule evaluations and two recommendations for the same journey
@@ -176,7 +170,7 @@ def test_d5_recommendation_lifecycle_expired(setup_db, mock_admin):
     signal_id = str(uuid.uuid4())
     correlation_id = str(uuid.uuid4())
 
-    db.add(SignalModel(id=signal_id, type="test_signal", org_id="SYSTEM_GLOBAL", metadata_data={"correlation_id": correlation_id}))
+    db.add(SignalModel(id=signal_id, type="test_signal", org_id="ORG-D5", clinic_id="CL-D5", metadata_data={"correlation_id": correlation_id}))
 
     eval_id = str(uuid.uuid4())
     db.add(RuleEvaluationModel(
@@ -216,7 +210,7 @@ def test_d5_restart_safe_duplicate_decision_prevention(setup_db, mock_admin):
     db.add(SignalModel(
         id=signal_id,
         type="test_signal",
-        org_id="SYSTEM_GLOBAL",
+        org_id="ORG-D5", clinic_id="CL-D5",
         metadata_data={"correlation_id": correlation_id}
     ))
     db.add(RuleEvaluationModel(
@@ -296,7 +290,7 @@ def test_d5_authority_states_separation(setup_db, monkeypatch):
     db.add(SignalModel(
         id=signal_id,
         type="test_signal",
-        org_id="UNASSIGNED",
+        org_id="ORG-D5", clinic_id="CL-D5",
         metadata_data={"correlation_id": correlation_id}
     ))
     db.add(RuleEvaluationModel(
@@ -336,8 +330,7 @@ def test_d5_authority_states_separation(setup_db, monkeypatch):
 
     app.dependency_overrides[get_current_user] = lambda: UnknownUser()
     resp_unknown = client.get(f"/api/v1/decisions/review/{signal_id}")
-    assert resp_unknown.status_code == 200
-    assert resp_unknown.json()["authority"]["state"] == "AUTHORITY_UNKNOWN"
+    assert resp_unknown.status_code == 403
 
     # Case B: NOT_AUTHORIZED when role is known string but unconfigured
     class UnregisteredUser:
@@ -349,20 +342,14 @@ def test_d5_authority_states_separation(setup_db, monkeypatch):
 
     app.dependency_overrides[get_current_user] = lambda: UnregisteredUser()
     resp_unauth = client.get(f"/api/v1/decisions/review/{signal_id}")
-    assert resp_unauth.status_code == 200
-    assert resp_unauth.json()["authority"]["state"] == "NOT_AUTHORIZED"
+    assert resp_unauth.status_code == 403
 
     # Case C: AUTHORITY_CHECK_FAILED when check failure occurs (exception in authority lookup)
-    class AdminUser:
-        id = "admin1"
-        role = "System Administrator"
-        is_active = True
-
     def fail_lookup(role):
         raise RuntimeError("DB connection timeout during authority lookup")
 
     monkeypatch.setattr(governance_registry, "get_authority_config", fail_lookup)
-    app.dependency_overrides[get_current_user] = lambda: AdminUser()
+    app.dependency_overrides[get_current_user] = lambda: assigned_user("Organization Administrator", "ORG-D5", "CL-D5")
     resp_fail = client.get(f"/api/v1/decisions/review/{signal_id}")
     assert resp_fail.status_code == 200
     assert resp_fail.json()["authority"]["state"] == "AUTHORITY_CHECK_FAILED"
@@ -379,7 +366,7 @@ def test_d5_no_signal_recommendation_fallback(setup_db, mock_admin):
     sig = SignalModel(
         id=signal_id,
         type="test_signal",
-        org_id="SYSTEM_GLOBAL",
+        org_id="ORG-D5", clinic_id="CL-D5",
         recommended_action="Legacy Fallback Action",
         metadata_data={"correlation_id": correlation_id}
     )

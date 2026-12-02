@@ -45,7 +45,7 @@ Base = declarative_base()
 # Every module that defines tables. All of them must be imported before create_all, otherwise
 # their tables are missing on a new database (the pipeline then fails, e.g. dce_context_evidence).
 _TABLE_MODULES = (
-    "event", "signal", "user", "otp", "governance_storage", "intelligence",
+    "event", "signal", "user", "authorization", "clinic_message", "otp", "governance_storage", "intelligence",
     "organization", "encounter", "clinic", "billing", "insurance", "connector",
     "audit", "telemetry", "settings", "rule", "evidence", "financial_reporting",
     "collaboration_models", "decision_context_models", "decision_record",

@@ -1,25 +1,29 @@
+from app.core.authorization_errors import AuthorizationRefusal
 from datetime import datetime, timedelta
-from typing import List, Dict, Any, Optional
-from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel
+from typing import List, Dict, Any, Optional, Union
+from app.api.permissions import PermissionRouter
+from fastapi import Depends, HTTPException, Request
+from pydantic import BaseModel, ValidationError
 from sqlalchemy.orm import Session
 from app.db.database import get_db
 from app.models.settings import SettingsModel
 from app.models.user import User, UserRole, ROLE_LABELS, canonical_role
+from app.api.finance_access import refuse
 from app.api.deps import get_current_user, RoleChecker
 from app.schemas.settings import SettingsUpdate, SettingsResponse
+from app.schemas.organization import OrganizationPreferences
 from app.core.email import send_email
 from app.core.config import settings as app_config
 from app.core import passwords
-from app.core.access import (OPERATIONS_ROLES, SETTINGS_WRITERS, USER_ADMINS, CLINIC_BOUND, ORG_WIDE,
+from app.core.access import (OPERATIONS_ROLES, SETTINGS_WRITERS, USER_ADMINS, CLINIC_BOUND, ORG_WIDE, audit_request_id,
                              changed_fields, check_assignable, clinic_for, is_platform, record,
                              require_clinic, require_org, role_of, target_org, user_for)
 from app.services import session_service
 
-router = APIRouter()
+router = PermissionRouter()
 
 SETTINGS_READ_ROLES = OPERATIONS_ROLES + [UserRole.READ_ONLY_AUDITOR.value]
-_SETTING_FIELDS = tuple(SettingsUpdate.model_fields.keys())
+_SETTING_FIELDS = tuple(k for k in SettingsUpdate.model_fields if k not in {"payment_card", "active_plan"})
 
 
 # ---------------------------------------------------------------------------------------------------
@@ -31,18 +35,18 @@ def _owner(db: Session, user: User, org_id: Optional[str], clinic_id: Optional[s
     if role_of(user) in CLINIC_BOUND:
         own = require_clinic(user, db)
         if clinic_id and clinic_id != own:
-            raise HTTPException(status_code=403, detail="Cross-scope access denied")
+            raise AuthorizationRefusal(status_code=403, detail="Cross-scope access denied")
         return require_org(user), own
     org = target_org(user, org_id)
     if clinic_id:
         clinic = clinic_for(db, user, clinic_id)
         if clinic.org_id != org:
-            raise HTTPException(status_code=403, detail="Cross-scope access denied")
+            raise AuthorizationRefusal(status_code=403, detail="Cross-scope access denied")
         return org, clinic.id
     return org, None
 
 
-def _row(db: Session, org_id: str, clinic_id: Optional[str], create: bool) -> Optional[SettingsModel]:
+def _row(db: Session, org_id: str, clinic_id: Optional[str], create: bool, *, commit=True) -> Optional[SettingsModel]:
     row = db.query(SettingsModel).filter(SettingsModel.org_id == org_id, SettingsModel.clinic_id == clinic_id).first() \
         if clinic_id else db.query(SettingsModel).filter(SettingsModel.org_id == org_id,
                                                          SettingsModel.clinic_id.is_(None)).first()
@@ -60,11 +64,18 @@ def _row(db: Session, org_id: str, clinic_id: Optional[str], create: bool) -> Op
     org = db.query(OrganizationModel).filter(OrganizationModel.id == org_id).first()
     if clinic is not None:
         row.practice_name = clinic.name
+        if clinic.time_zone:
+            row.timezone = clinic.time_zone
         if clinic.phone:
             row.practice_phone = clinic.phone
     elif base is None and org is not None:
         row.practice_name = org.name
+        if org.contact_phone:
+            row.practice_phone = org.contact_phone
     db.add(row)
+    if not commit:
+        db.flush()
+        return row
     try:
         db.commit()
     except Exception:
@@ -82,31 +93,97 @@ def _response(row: SettingsModel) -> SettingsModel:
     return row
 
 
-@router.get("", response_model=SettingsResponse, dependencies=[Depends(RoleChecker(SETTINGS_READ_ROLES))])
+class DisplaySettings(BaseModel):
+    practice_name: Optional[str] = None
+    theme_mode: Optional[str] = None
+    timezone: Optional[str] = None
+    language: Optional[str] = None
+
+
+@router.get("", response_model=Union[SettingsResponse, DisplaySettings], dependencies=[Depends(RoleChecker(SETTINGS_READ_ROLES))])
 def get_settings(org_id: Optional[str] = None, clinic_id: Optional[str] = None, db: Session = Depends(get_db),
                  current_user: User = Depends(get_current_user)):
     """The configuration of the caller's organization (or clinic, for clinic roles or with clinic_id)."""
     owner_org, owner_clinic = _owner(db, current_user, org_id, clinic_id)
+    if current_user.role not in SETTINGS_WRITERS:
+        row = _row(db, owner_org, owner_clinic, create=False) or _row(db, owner_org, None, create=False)
+        return DisplaySettings(**{field: getattr(row, field, None) for field in DisplaySettings.model_fields})
     return _response(_row(db, owner_org, owner_clinic, create=True))
 
 
 @router.post("", response_model=SettingsResponse, dependencies=[Depends(RoleChecker(SETTINGS_WRITERS))])
-def update_settings(payload: SettingsUpdate, org_id: Optional[str] = None, clinic_id: Optional[str] = None,
+def update_settings(payload: SettingsUpdate, request: Request, org_id: Optional[str] = None, clinic_id: Optional[str] = None,
+                    correlation_id: str = Depends(audit_request_id),
                     db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
     """Update the configuration of the caller's organization or clinic; the change is audited."""
+    if {"active_plan", "payment_card"} & payload.model_fields_set:
+        refuse(request, db, current_user, target_type="billing_settings")
     owner_org, owner_clinic = _owner(db, current_user, org_id, clinic_id)
-    row = _row(db, owner_org, owner_clinic, create=True)
+    if owner_clinic:
+        from app.services.clinic_lifecycle import require_active_parent
+        require_active_parent(db, owner_org, lock=True)
+    row = _row(db, owner_org, owner_clinic, create=True, commit=False)
     update_data = payload.model_dump(exclude_unset=True)
     before = {k: getattr(row, k) for k in update_data}
+    if not owner_clinic:
+        from app.api.permissions import effective_permissions
+        from app.models.organization import OrganizationModel
+        from app.services.organization_service import update_profile
+        org = db.get(OrganizationModel, owner_org)
+        preference_fields = OrganizationPreferences.model_fields.keys() & update_data.keys()
+        if preference_fields:
+            try:
+                OrganizationPreferences.model_validate({
+                    **OrganizationPreferences.stored_values(row),
+                    **{key: update_data[key] for key in preference_fields},
+                })
+            except ValidationError as error:
+                raise HTTPException(422, [{"loc": ["body", *issue["loc"]], "msg": issue["msg"]}
+                                          for issue in error.errors(include_input=False)]) from error
+        aliases = {"practice_name": "name", "practice_phone": "contact_phone", "timezone": "time_zone"}
+        updates = {field: update_data[key] for key, field in aliases.items()
+                   if key in update_data and org and getattr(org, field) != update_data[key]}
+        if updates:
+            if "organizations.update_organization" not in effective_permissions(db, current_user):
+                raise AuthorizationRefusal(403, "Access denied")
+            update_profile(db, org, current_user, updates, correlation_id=correlation_id)
+        if org:
+            for alias, field in aliases.items():
+                if alias in update_data:
+                    update_data[alias] = getattr(org, field)
+    if owner_clinic:
+        from app.models.clinic import ClinicModel, ClinicSettings
+        from app.schemas.clinic import ClinicPreferences, WEEK
+        from app.schemas.organization import LAUNCH_TIME_ZONES
+        clinic = db.query(ClinicModel).filter_by(id=owner_clinic).with_for_update().one()
+        zone = update_data.get("timezone")
+        if zone and zone != row.timezone:
+            if zone not in LAUNCH_TIME_ZONES.get(clinic.country, ()):
+                raise HTTPException(422, "Choose a supported time zone for the clinic country")
+            clinic.time_zone = zone
+            clinic.version += 1
+        if any(k in update_data and update_data[k] != getattr(row, k) for k in ("open_time", "close_time")):
+            policy = db.get(ClinicSettings, owner_clinic)
+            if policy and policy.hours and len({str(v) for v in policy.hours.values()}) > 1:
+                raise HTTPException(409, "Edit this clinic's weekly schedule in Clinics & Facilities")
+            shift = {"start": update_data.get("open_time", row.open_time), "end": update_data.get("close_time", row.close_time)}
+            try:
+                schedule = ClinicPreferences(hours={day: shift for day in WEEK}).model_dump()["hours"]
+            except ValidationError as exc:
+                raise HTTPException(422, "Enter distinct opening and closing times in HH:MM format") from exc
+            if not policy:
+                policy = ClinicSettings(clinic_id=owner_clinic)
+                db.add(policy)
+            policy.hours = schedule
+            clinic.version += 1
     for key, value in update_data.items():
         setattr(row, key, value)
-    diff = changed_fields(before, {k: getattr(row, k) for k in update_data},
-                          [k for k in update_data if k != "payment_card"])
-    if "payment_card" in update_data and before.get("payment_card") != row.payment_card:
-        diff = "; ".join(x for x in (diff, "payment_card changed") if x)
+    diff = changed_fields(before, {k: getattr(row, k) for k in update_data}, update_data)
     if diff:
         record(db, current_user, "SETTINGS_UPDATED", "Configuration", org_id=owner_org, clinic_id=owner_clinic,
-               target_type="clinic_settings" if owner_clinic else "organization_settings", target_id=row.id, detail=diff)
+               target_type="clinic_settings" if owner_clinic else "organization_settings", target_id=row.id,
+               detail="Changed fields: " + ", ".join(sorted(k for k in update_data if before[k] != update_data[k])),
+               correlation_id=correlation_id)
     db.commit()
     db.refresh(row)
     return _response(row)
@@ -160,25 +237,25 @@ def get_team_members(org_id: Optional[str] = None, db: Session = Depends(get_db)
 def _clinic_for_role(db: Session, actor: User, role: str, org: str, clinic_id: Optional[str]) -> Optional[str]:
     """The clinic a user of this role is assigned to: clinic roles need one inside the organization
     (a Clinic Administrator can only assign their own); organization-wide roles have none."""
+    from app.services.clinic_lifecycle import require_active_parent, require_active_clinic
+    require_active_parent(db, org, lock=True)
     if role in ORG_WIDE or role == UserRole.ORGANIZATION_ADMINISTRATOR.value:
         return None
     if role_of(actor) == UserRole.CLINIC_ADMINISTRATOR.value:
         own = require_clinic(actor, db)
         if clinic_id and clinic_id != own:
-            raise HTTPException(status_code=403, detail="You can only assign users to your own clinic")
-        return own
+            raise AuthorizationRefusal(status_code=403, detail="You can only assign users to your own clinic")
+        return require_active_clinic(db, own, lock=True).id
     from app.models.clinic import ClinicModel
     if not clinic_id:
         clinics = db.query(ClinicModel).filter(ClinicModel.org_id == org, ClinicModel.status == "Active").all()
         if len(clinics) != 1:
             raise HTTPException(status_code=400, detail=f"Choose the clinic for the {ROLE_LABELS.get(role, role)}")
-        return clinics[0].id
+        return require_active_clinic(db, clinics[0].id, lock=True).id
     clinic = clinic_for(db, actor, clinic_id)
     if clinic.org_id != org:
-        raise HTTPException(status_code=403, detail="Cross-scope access denied")
-    if clinic.status != "Active":
-        raise HTTPException(status_code=409, detail="The clinic is inactive")
-    return clinic.id
+        raise AuthorizationRefusal(status_code=403, detail="Cross-scope access denied")
+    return require_active_clinic(db, clinic.id, lock=True).id
 
 
 def _send_invitation(user: User, code: str, token: str, inviter: User) -> bool:
@@ -206,7 +283,8 @@ class InviteIn(BaseModel):
 
 
 @router.post("/team/invite", dependencies=[Depends(RoleChecker(USER_ADMINS))])
-def invite_team_member(payload: InviteIn, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+def invite_team_member(payload: InviteIn, db: Session = Depends(get_db), current_user: User = Depends(get_current_user),
+                       correlation_id: str = Depends(audit_request_id)):
     """Invite a user into the caller's organization with one of the approved roles. The user receives a
     link to accept the terms and set a password; until then the account is pending."""
     email = (payload.email or "").strip().lower()
@@ -218,9 +296,10 @@ def invite_team_member(payload: InviteIn, db: Session = Depends(get_db), current
         raise HTTPException(status_code=400, detail=f"Invalid role. Must be one of {valid}")
     check_assignable(current_user, role)
     org = target_org(current_user, payload.org_id)
-    from app.core.access import org_is_suspended
-    if org_is_suspended(db, org):
-        raise HTTPException(status_code=409, detail="The organization is suspended")
+    from app.core.access import organization_status
+    status = organization_status(db, org)
+    if status in {"draft", "suspended", "archived"}:
+        raise HTTPException(status_code=409, detail=f"Invitations are unavailable while the organization is {status}")
     if db.query(User).filter(User.email == email).first():
         raise HTTPException(status_code=409, detail="Email already registered")
     clinic_id = _clinic_for_role(db, current_user, role, org, payload.clinic_id)
@@ -233,7 +312,7 @@ def invite_team_member(payload: InviteIn, db: Session = Depends(get_db), current
     _, code, token = passwords.issue(db, email, "invite",
                                      timedelta(hours=int(getattr(app_config, "INVITE_EXPIRE_HOURS", 72))))
     record(db, current_user, "USER_INVITED", "User Management", org_id=org, clinic_id=clinic_id, target_type="user",
-           target_id=new_user.id, detail=f"{email} as {role}")
+           target_id=new_user.id, detail=f"{email} as {role}", correlation_id=correlation_id)
     db.commit()
     db.refresh(new_user)
     sent = _send_invitation(new_user, code, token, current_user)
@@ -270,7 +349,7 @@ def update_team_member(user_id: int, payload: MemberUpdate, db: Session = Depend
     before = {"full_name": target.full_name, "role": canonical_role(target.role), "clinic_id": target.clinic_id}
     if "role" in data or "clinic_id" in data:
         if target.id == current_user.id:
-            raise HTTPException(status_code=403, detail="You cannot change your own role or clinic")
+            raise AuthorizationRefusal(status_code=403, detail="You cannot change your own role or clinic")
         role = canonical_role(data.get("role") or target.role)
         if role != UserRole.UNASSIGNED.value:
             check_assignable(current_user, role)
@@ -324,9 +403,9 @@ def revoke_team_member(user_id: int, db: Session = Depends(get_db), current_user
     """Revoke access for a team member: the account is deactivated and its sessions end."""
     user = user_for(db, current_user, user_id)
     if is_platform(user):
-        raise HTTPException(status_code=403, detail="Cannot revoke super admin")
+        raise AuthorizationRefusal(status_code=403, detail="Cannot revoke super admin")
     if user.id == current_user.id:
-        raise HTTPException(status_code=403, detail="You cannot revoke your own access")
+        raise AuthorizationRefusal(status_code=403, detail="You cannot revoke your own access")
     user.is_active = False
     user.token_invalid_before = datetime.utcnow()
     user.updated_at = datetime.utcnow()
@@ -379,7 +458,7 @@ def get_integrations(db: Session = Depends(get_db), current_user: User = Depends
 @router.post("/integrations/{integration_id}/toggle", dependencies=[Depends(RoleChecker([UserRole.SYSTEM_ADMINISTRATOR.value, UserRole.ORGANIZATION_ADMINISTRATOR.value]))])
 def toggle_integration(integration_id: str, db: Session = Depends(get_db)):
     """Toggle the connected status of an integration. Removed per F-20 (No shadow state allowed)."""
-    raise HTTPException(status_code=403, detail="Integrations cannot be manually toggled. They are governed by actual connector state.")
+    raise AuthorizationRefusal(status_code=403, detail="Integrations cannot be manually toggled. They are governed by actual connector state.")
 
 
 @router.post("/send-sms-reminder")

@@ -96,10 +96,15 @@ def _backfill_ownership(bind, insp) -> None:
         used |= {r[0] for r in bind.execute(sa.text("SELECT DISTINCT org_id FROM users WHERE org_id IS NOT NULL"))}
     if insp.has_table("signals"):
         used |= {r[0] for r in bind.execute(sa.text("SELECT DISTINCT org_id FROM signals WHERE org_id IS NOT NULL"))}
-    for org_id in sorted(o for o in used if o and o != "UNASSIGNED" and o not in have_orgs):
-        bind.execute(sa.text("INSERT INTO organizations (id, name, status, time_zone, created_date, updated_at) "
-                             "VALUES (:id, :name, 'Active', 'UTC', :now, :now)"),
-                     {"id": org_id, "name": org_id, "now": now})
+    missing = sorted(o for o in used if o and o != "UNASSIGNED" and o not in have_orgs)
+    if missing:
+        # The baseline may already have created the current model on an unversioned database.
+        orgs_table = sa.Table("organizations", sa.MetaData(), autoload_with=bind)
+        for org_id in missing:
+            values = dict(id=org_id, name=org_id, status="Active", time_zone="UTC", created_date=now, updated_at=now)
+            if "name_key" in orgs_table.c:
+                values["name_key"] = " ".join(org_id.split()).casefold()
+            bind.execute(orgs_table.insert().values(**values))
 
     # Clinic ownership is reconciled by r2_ms001_ownership (explicit org_clinics mappings first).
 

@@ -1,255 +1,274 @@
-
 import { authStorage } from '@/utils/authStorage';
-import React, { useState, useEffect, useRef } from 'react';
-import { Search, MessageSquare, Send, CheckCircle2 } from 'lucide-react';
+import { fetchWithAuth } from '@/utils/fetchWithAuth';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { Search, MessageSquare, Send, CheckCircle2, X } from 'lucide-react';
 import { getBackendWsBaseUrl } from '@/utils/wsUrl';
+import { useVisibleChatReads } from '@/hooks/useVisibleChatReads';
 
-const threadKey = (a: string, b: string) =>
-  [a, b].map((s) => s.toLowerCase().trim()).sort().join('|');
+type Room = { id: string; name: string };
+type Contact = { id: number; name: string; role: string };
+export type ChatMessage = { id: number; sender_id: number; recipient_id: number | null; created_at: string; text: string; unread?: boolean };
+type Message = ChatMessage;
+export type QuickThread = {peer: number | 'clinic'; name: string};
 
-const STORAGE_PREFIX = 'sentinel_msg_thread_';
-
-interface Message {
-  from: string;
-  to: string;
-  text: string;
-  time: string;
-  isMe: boolean;
+type MessagePage = { messages: Message[]; next_after: number; next_before: number | null; has_more: boolean;
+  unread_threads?: {peer_id: number | null; count: number}[] };
+function mergePage(previous: Message[], page: Message[]) {
+  const rows = new Map(previous.map(row => [row.id, row]));
+  for (const row of page) rows.set(row.id, row);
+  return [...rows.values()].sort((a, b) => a.id - b.id);
+}
+async function readChat<T>(path: string): Promise<T> {
+  const response = await fetchWithAuth('/api/v1/pasme/chat/' + path);
+  if (!response.ok) throw new Error(String(response.status));
+  return response.json();
 }
 
-function loadThread(me: string, other: string): Message[] {
-  try { return JSON.parse(localStorage.getItem(STORAGE_PREFIX + threadKey(me, other)) || '[]'); }
-  catch { return []; }
-}
-
-function saveThread(me: string, other: string, messages: Message[]) {
-  localStorage.setItem(STORAGE_PREFIX + threadKey(me, other), JSON.stringify(messages));
-}
-
-interface Contact {
-  id?: string;
-  name: string;
-  role: string;
-  status: string;
-}
-
-export const TeamMessagingView: React.FC<{ currentUser?: { full_name: string }; activeContact: string | null; onContactSelect: (id: string | null) => void }> = ({ currentUser, activeContact, onContactSelect }) => {
-  const myName: string = currentUser?.full_name || 'Clinic Admin';
-
-  const [allContacts, setAllContacts] = useState<Contact[]>([]);
-  const [activeMessages, setActiveMessages] = useState<Message[]>([]);
-  const [unreadMap, setUnreadMap] = useState<Record<string, number>>({});
-  const [newMessageText, setNewMessageText] = useState('');
-  const [searchTerm, setSearchTerm] = useState('');
-  const scrollRef = useRef<HTMLDivElement>(null);
-  const ws = useRef<WebSocket | null>(null);
-  const activeContactRef = useRef<string | null>(null);
-  const myNameRef = useRef<string>(myName);
-
+export function TeamMessagingView({ canAnnounce, canMarkRead = false, canDirect = true }: { canAnnounce: boolean; canMarkRead?: boolean; canDirect?: boolean }) {
+  const [rooms, setRooms] = useState<Room[]>([]);
+  const [clinic, setClinic] = useState('');
+  const [me, setMe] = useState<number | null>(null);
+  const [error, setError] = useState('');
   useEffect(() => {
-    // Fetch dynamic contacts
-    const fetchContacts = async () => {
-      try {
-        const response = await fetch(`${process.env.NEXT_PUBLIC_BACKEND_URL}/api/v1/settings/team`, {
-          headers: { 'Authorization': `Bearer ${localStorage.getItem('sentinel_token')}` }
-        });
-        if (response.ok) {
-          const data = await response.json();
-          const mapped: Contact[] = data.map((u: any) => ({
-            id: u.id,
-            name: u.full_name || u.email,
-            role: u.role || 'Staff',
-            status: 'online'
-          }));
-          setAllContacts(mapped.filter((c) => c.name.toLowerCase() !== myName.toLowerCase()));
-        } else {
-          setAllContacts([]);
-          console.warn('Failed to load contacts from API.');
-        }
-      } catch (err) {
-        console.error('Failed to fetch contacts', err);
-        setAllContacts([]);
-      }
-    };
-    fetchContacts();
-  }, [myName]);
-
-  useEffect(() => { activeContactRef.current = activeContact; }, [activeContact]);
-  useEffect(() => { myNameRef.current = myName; }, [myName]);
-
-   
-  useEffect(() => {
-    if (activeContact) {
-      setActiveMessages(loadThread(myName, activeContact));
-      setUnreadMap((prev) => ({ ...prev, [activeContact]: 0 }));
-    } else {
-      setActiveMessages([]);
-    }
-  }, [activeContact, myName]);
-
-  useEffect(() => {
-    if (scrollRef.current) scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
-  }, [activeMessages]);
-
-  const orgId: string | undefined = (currentUser as { org_id?: string } | undefined)?.org_id;
-
-  useEffect(() => {
-    // The backend room is "org_<org id>" and the socket is authenticated with the session token.
-    const base = getBackendWsBaseUrl();
-    const token = typeof window !== 'undefined' ? authStorage().getItem('token') : null;
-    if (!base || !token || !orgId) return;
-    const socket = new WebSocket(
-      `${base}/api/v1/pasme/chat/ws/${encodeURIComponent(`org_${orgId}`)}?token=${encodeURIComponent(token)}`
-    );
-    ws.current = socket;
-
-    socket.onmessage = (event) => {
-      try {
-        const payload: { from: string; to: string; text: string; time: string } = JSON.parse(event.data);
-        const me = myNameRef.current;
-        if (payload.to.toLowerCase() !== me.toLowerCase()) return;
-        if (payload.from.toLowerCase() === me.toLowerCase()) return;
-
-        const newMsg: Message = { from: payload.from, to: payload.to, text: payload.text, time: payload.time, isMe: false };
-        const thread = loadThread(me, payload.from);
-        thread.push(newMsg);
-        saveThread(me, payload.from, thread);
-
-        if (activeContactRef.current?.toLowerCase() === payload.from.toLowerCase()) {
-          setActiveMessages([...thread]);
-        } else {
-          setUnreadMap((prev) => ({ ...prev, [payload.from]: (prev[payload.from] || 0) + 1 }));
-        }
-      } catch (e) { console.error('WS parse error', e); }
-    };
-
-    return () => socket.close();
-  }, [orgId]);
-
-  const handleSendMessage = () => {
-    if (!newMessageText.trim() || !activeContact) return;
-    const timeNow = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-    const newMsg: Message = { from: myName, to: activeContact, text: newMessageText, time: timeNow, isMe: true };
-    const thread = [...activeMessages, newMsg];
-    setActiveMessages(thread);
-    saveThread(myName, activeContact, thread);
-    setNewMessageText('');
-    if (ws.current?.readyState === WebSocket.OPEN) {
-      ws.current.send(JSON.stringify({ from: myName, to: activeContact, text: newMsg.text, time: timeNow }));
-    }
-  };
-
-  const filteredContacts = allContacts.filter((c) =>
-    c.name.toLowerCase().includes(searchTerm.toLowerCase())
-  );
-
-  return (
-    <div className="animate-in fade-in duration-500 max-w-[1600px] mx-auto space-y-6 h-[calc(100vh-140px)] flex flex-col">
-      <div className="flex-shrink-0">
-        <h2 className="text-3xl font-extrabold text-white tracking-tight flex items-center gap-3">
-          <MessageSquare className="w-8 h-8 text-blue-400" />
-          Team Messaging (PASME)
-        </h2>
-        <p className="text-sm text-white/60 mt-1 font-medium">Secure, real-time clinical communication and operational alerts.</p>
-      </div>
-
-      <div className="flex-1 flex gap-6 min-h-0">
-        <div className="w-80 bg-white/5 border border-white/10 rounded-[20px] premium-shadow flex flex-col flex-shrink-0">
-          <div className="p-4 border-b border-white/10">
-            <div className="relative">
-              <Search className="w-4 h-4 text-white/60 absolute left-3 top-1/2 -translate-y-1/2" />
-              <input type="text" placeholder="Search staff or departments..." value={searchTerm}
-                onChange={(e) => setSearchTerm(e.target.value)}
-                className="w-full bg-white/5 border border-white/10 rounded-[12px] pl-9 pr-4 py-2.5 text-sm text-white placeholder-white/40 focus:outline-none focus:border-blue-500/50" />
-            </div>
-          </div>
-          <div className="flex-1 overflow-y-auto custom-scrollbar p-2 space-y-1">
-            {filteredContacts.map((contact) => {
-              const isActive = activeContact === contact.name;
-              const unread = unreadMap[contact.name] || 0;
-              const thread = loadThread(myName, contact.name);
-              const lastMsg = thread[thread.length - 1];
-              return (
-                <button key={contact.name} onClick={() => onContactSelect(contact.name)}
-                  className={`w-full flex items-center gap-3 p-3 rounded-[12px] transition-all text-left ${isActive ? 'bg-blue-600/20 border border-blue-500/30' : 'hover:bg-white/5 border border-transparent'}`}>
-                  <div className="relative flex-shrink-0">
-                    <div className={`w-10 h-10 rounded-full flex items-center justify-center font-bold text-sm ${isActive ? 'bg-blue-500/30 text-blue-400' : 'bg-white/10 text-white/70'}`}>
-                      {contact.name.charAt(0)}
-                    </div>
-                    <div className={`absolute bottom-0 right-0 w-3 h-3 rounded-full border-2 border-[var(--color-surface)] ${contact.status === 'online' ? 'bg-emerald-400' : contact.status === 'away' ? 'bg-amber-400' : 'bg-gray-400'}`} />
-                  </div>
-                  <div className="flex-1 min-w-0">
-                    <div className="flex justify-between items-center">
-                      <p className={`text-sm font-bold truncate ${isActive ? 'text-white' : 'text-white/90'}`}>{contact.name}</p>
-                      {unread > 0 && <span className="text-[10px] bg-blue-500 text-white px-1.5 py-0.5 rounded-full font-bold">{unread}</span>}
-                    </div>
-                    <p className="text-xs text-white/60 truncate mt-0.5">
-                      {lastMsg ? `${lastMsg.isMe ? 'You: ' : ''}${lastMsg.text}` : contact.role}
-                    </p>
-                  </div>
-                </button>
-              );
-            })}
-          </div>
-        </div>
-
-        <div className="flex-1 bg-white/5 border border-white/10 rounded-[20px] premium-shadow flex flex-col min-w-0 relative overflow-hidden">
-          {activeContact ? (
-            <>
-              <div className="p-4 border-b border-white/10 flex items-center gap-3 bg-[var(--color-surface)]/50 backdrop-blur-md z-10">
-                <div className="w-10 h-10 rounded-full bg-blue-500/20 flex items-center justify-center font-bold text-blue-400">{activeContact.charAt(0)}</div>
-                <div>
-                  <h3 className="text-base font-bold text-white">{activeContact}</h3>
-                  <p className="text-xs text-emerald-400 flex items-center gap-1"><span className="w-1.5 h-1.5 bg-emerald-400 rounded-full" /> Online now</p>
-                </div>
-              </div>
-
-              <div ref={scrollRef} className="flex-1 overflow-y-auto p-6 space-y-4 custom-scrollbar">
-                {activeMessages.length === 0 ? (
-                  <div className="h-full flex flex-col items-center justify-center text-white/60">
-                    <MessageSquare className="w-12 h-12 mb-3 opacity-20" />
-                    <p className="text-sm">No messages yet.</p>
-                    <p className="text-xs">Start a secure conversation with {activeContact}.</p>
-                  </div>
-                ) : activeMessages.map((msg, i) => (
-                  <div key={i} className={`flex ${msg.isMe ? 'justify-end' : 'justify-start'}`}>
-                    <div className={`max-w-[70%] p-3 rounded-[16px] ${msg.isMe ? 'bg-blue-600 text-white rounded-br-sm' : 'bg-[#1a0b2e] border border-white/10 text-white/90 rounded-bl-sm'}`}>
-                      {!msg.isMe && <p className="text-[10px] text-white/60 font-semibold mb-1">{msg.from}</p>}
-                      <p className="text-sm">{msg.text}</p>
-                      <p className={`text-[10px] mt-1.5 flex items-center gap-1 ${msg.isMe ? 'text-white/70 justify-end' : 'text-white/60'}`}>
-                        {msg.time}{msg.isMe && <CheckCircle2 className="w-3 h-3 text-white/70" />}
-                      </p>
-                    </div>
-                  </div>
-                ))}
-              </div>
-
-              <div className="p-4 border-t border-white/10 bg-[var(--color-surface)]/50 backdrop-blur-md">
-                <div className="flex items-end gap-3">
-                  <div className="flex-1 bg-white/5 border border-white/10 rounded-[16px] p-1 flex items-center">
-                    <input type="text" value={newMessageText} onChange={(e) => setNewMessageText(e.target.value)}
-                      onKeyDown={(e) => e.key === 'Enter' && handleSendMessage()}
-                      placeholder={`Message ${activeContact}...`}
-                      className="w-full bg-transparent border-none px-4 py-2 text-sm text-white placeholder-white/40 focus:outline-none" />
-                  </div>
-                  <button onClick={handleSendMessage} disabled={!newMessageText.trim()}
-                    className="p-3 bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white rounded-[14px] transition-colors">
-                    <Send className="w-5 h-5 ml-0.5" />
-                  </button>
-                </div>
-              </div>
-            </>
-          ) : (
-            <div className="h-full flex flex-col items-center justify-center text-white/60">
-              <div className="w-20 h-20 bg-white/5 rounded-full flex items-center justify-center mb-4">
-                <MessageSquare className="w-10 h-10 text-blue-400" />
-              </div>
-              <h3 className="text-xl font-bold text-white mb-1">Team Messaging</h3>
-              <p className="text-sm text-center max-w-sm">Select a contact from the sidebar to start an encrypted secure conversation.</p>
-            </div>
-          )}
-        </div>
-      </div>
+    let active = true;
+    Promise.all(['/api/v1/pasme/chat/rooms', '/api/v1/auth/me'].map(async path => {
+      const response = await fetchWithAuth(path);
+      if (!response.ok) throw new Error();
+      return response.json();
+    })).then(([available, actor]) => {
+      if (!active) return;
+      setRooms(available);
+      setMe(actor.id);
+      if (available.length === 1) setClinic(available[0].id);
+    }).catch(() => { if (active) setError('Unable to load your clinic rooms.'); });
+    return () => { active = false; };
+  }, []);
+  return <section className="space-y-4 text-white">
+    <div>
+      <h2 className="text-3xl font-extrabold flex items-center gap-3"><MessageSquare /> Team Messaging</h2>
+      <p className="text-sm text-white/60 mt-1 font-medium">Secure, real-time clinical communication and operational alerts.</p>
     </div>
-  );
-};
+    <label className="flex items-center gap-3">Clinic
+      <select value={clinic} onChange={e => setClinic(e.target.value)} className="bg-[var(--color-surface)] p-2 rounded">
+        <option value="">Select clinic</option>
+        {rooms.map(room => <option key={room.id} value={room.id}>{room.name}</option>)}
+      </select>
+    </label>
+    {error && <p role="alert">{error}</p>}
+    {clinic && me !== null && <ClinicConversation key={clinic} clinic={clinic} me={me} canAnnounce={canAnnounce} canDirect={canDirect} canMarkRead={canMarkRead} />}
+  </section>;
+}
+
+export function ClinicConversation({ clinic, me, canAnnounce, canDirect, canMarkRead, quick, onClose }: {
+  clinic: string; me: number; canAnnounce: boolean; canDirect: boolean; canMarkRead: boolean; quick?: QuickThread; onClose?: () => void;
+}) {
+  const [contacts, setContacts] = useState<Contact[]>([]);
+  const [messages, setMessages] = useState<Message[]>([]);
+  const [selected, setSelected] = useState<number | 'clinic' | null>(quick?.peer ?? null);
+  const [search, setSearch] = useState('');
+  const [draft, setDraft] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const [older, setOlder] = useState(false);
+  const pending = useRef<{ id: string; text: string; target: typeof selected } | null>(null);
+  const [unread, setUnread] = useState(new Map<number | 'clinic', number>());
+  const historyPanel = useRef<HTMLDivElement>(null);
+  const sending = useRef(false);
+  const generation = useRef(0);
+  const forward = useRef<number | null>(null);
+  const backward = useRef<number | null>(null);
+  const refreshing = useRef(false);
+  const refreshAgain = useRef(false);
+  const loadingOlder = useRef(false);
+  const url = '/api/v1/pasme/chat/';
+  const scope = '?clinic_id=' + encodeURIComponent(clinic);
+  const history = 'messages' + scope + '&paged=true' + (quick ?
+    (quick.peer === 'clinic' ? '&announcements_only=true' : '&peer_id=' + quick.peer) : '');
+  const resetAccess = useCallback(() => {
+    generation.current++;
+    forward.current = backward.current = null;
+    refreshing.current = loadingOlder.current = refreshAgain.current = false;
+    setMessages([]); setContacts([]); setOlder(false); setUnread(new Map());
+    setSelected(null); setDraft(''); pending.current = null;
+    setError('Clinic access ended.');
+  }, []);
+  const reload = useCallback(async () => {
+    if (refreshing.current) { refreshAgain.current = true; return; }
+    const version = generation.current;
+    refreshing.current = true;
+    try {
+      const team = await readChat<Contact[]>('contacts' + scope);
+      if (version !== generation.current) return;
+      setContacts(team);
+      do {
+        refreshAgain.current = false;
+        let more: boolean;
+        do {
+          const after: number | null = forward.current;
+          const page = await readChat<MessagePage>(history + (after === null ? '' : '&after=' + after));
+          if (version !== generation.current) return;
+          if (after === null) {
+            backward.current = page.next_before;
+            setOlder(page.has_more);
+          } else if (page.has_more && page.next_after <= after) {
+            throw new Error('Invalid forward cursor');
+          }
+          forward.current = page.next_after;
+          setUnread(new Map((page.unread_threads ?? []).map(t => [t.peer_id ?? 'clinic', t.count])));
+          setMessages(previous => mergePage(previous, page.messages));
+          more = after !== null && page.has_more;
+        } while (more);
+      } while (refreshAgain.current);
+      setError('');
+    } catch (err) {
+      if (version !== generation.current) return;
+      if ([401, 403, 404].includes(Number((err as {status?: number})?.status ?? (err as Error)?.message))) resetAccess();
+      else setError('Unable to refresh this conversation.');
+    } finally {
+      if (version === generation.current) refreshing.current = false;
+    }
+  }, [history, scope, resetAccess]);
+  useEffect(() => {
+    let active = true;
+    let socket: WebSocket | null = null;
+    let retry: number | undefined;
+    const base = getBackendWsBaseUrl();
+    const connect = () => {
+      const token = authStorage().getItem('token');
+      if (!active || !base || !token) return;
+      socket = new WebSocket(base + '/api/v1/pasme/chat/ws/' +
+        encodeURIComponent('clinic_' + clinic) + '?token=' + encodeURIComponent(token));
+      socket.onopen = socket.onmessage = () => { if (active) void reload(); };
+      socket.onclose = event => {
+        if (!active) return;
+        if (event.code === 1008) { resetAccess(); return; }
+        retry = window.setTimeout(connect, 1000);
+      };
+    };
+    void reload();
+    const onRead = (e: Event) => { if ((e as CustomEvent).detail?.clinic === clinic) void reload(); };
+    window.addEventListener('clinic-chat-read', onRead);
+    connect();
+    const timer = window.setInterval(reload, 15000);
+    return () => {
+      active = false;
+      window.removeEventListener('clinic-chat-read', onRead);
+      generation.current++;
+      refreshing.current = refreshAgain.current = loadingOlder.current = false;
+      window.clearInterval(timer); window.clearTimeout(retry);
+      if (socket) { socket.onclose = null; socket.close(); }
+    };
+  }, [clinic, reload, resetAccess]);
+  const contact = contacts.find(item => item.id === selected);
+  const audience = selected === 'clinic' ? 'Entire clinic' : contact?.name;
+  const thread = messages.filter(row => selected === 'clinic' ? row.recipient_id === null :
+    row.recipient_id !== null && ((row.sender_id === me && row.recipient_id === selected) ||
+    (row.sender_id === selected && row.recipient_id === me)));
+  const latestInThread = thread.at(-1)?.id;
+  useVisibleChatReads(historyPanel, clinic, selected, messages, canMarkRead && !!(audience || quick));
+  useEffect(() => {
+    if (historyPanel.current) historyPanel.current.scrollTop = historyPanel.current.scrollHeight;
+  }, [selected, latestInThread]);
+  const previews = new Map<number, Message>();
+  for (const row of messages) {
+    if (row.recipient_id === null) continue;
+    const other = row.sender_id === me ? row.recipient_id : row.sender_id;
+    previews.set(other, row);
+  }
+  const selectable = selected === 'clinic' ? canAnnounce : canDirect && !!contact;
+  const choose = (target: typeof selected) => { setSelected(target); setDraft(''); pending.current = null; };
+  async function send() {
+    if (!draft.trim() || !selectable || sending.current) return;
+    sending.current = true;
+    setBusy(true);
+    const text = draft.trim();
+    if (pending.current?.text !== text || pending.current.target !== selected) {
+      pending.current = { id: crypto.randomUUID(), text, target: selected };
+    }
+    try {
+      const path = selected === 'clinic' ? 'announcements' : 'direct/' + selected;
+      const response = await fetchWithAuth(url + path + scope, {method: 'POST',
+        headers: {'Content-Type': 'application/json'}, body: JSON.stringify({text, request_id: pending.current.id})});
+      if (!response.ok) throw new Error();
+      setDraft(''); pending.current = null;
+      await reload();
+    } catch { setError('Message could not be confirmed. Retry to check delivery.'); }
+    finally { sending.current = false; setBusy(false); }
+  }
+  async function loadOlder() {
+    if (backward.current === null || loadingOlder.current) return;
+    const version = generation.current;
+    loadingOlder.current = true;
+    try {
+      const page = await readChat<MessagePage>(history + '&before=' + backward.current);
+      if (version !== generation.current) return;
+      backward.current = page.next_before;
+      setMessages(previous => mergePage(previous, page.messages));
+      setOlder(page.has_more);
+    } catch (err) {
+      if (version !== generation.current) return;
+      if ([401, 403, 404].includes(Number((err as {status?: number})?.status ?? (err as Error)?.message))) resetAccess();
+      else setError('Unable to load older messages.');
+    } finally {
+      if (version === generation.current) loadingOlder.current = false;
+    }
+  }
+  if (quick) return <div role="dialog" aria-label="Quick chat" aria-modal="true" className="fixed inset-0 z-[100] flex items-center justify-center bg-[#111827]/40 backdrop-blur-sm animate-in fade-in">
+    <div className="bg-white/5 border border-white/10 rounded-[28px] w-full max-w-md premium-shadow overflow-hidden flex flex-col h-[500px] max-h-[90vh] animate-in zoom-in-95 duration-300">
+      <div className="px-6 py-4 bg-[#F8FAFC] border-b border-[#E8EDF5] flex items-center justify-between">
+        <div className="flex items-center gap-3"><span className="w-9 h-9 rounded-full bg-gradient-to-br from-[#2563EB] to-[#1D4ED8] flex items-center justify-center text-white font-extrabold text-sm">{quick.name.charAt(0)}</span>
+          <div><h4 className="text-sm font-bold text-slate-900">{quick.name}</h4>{quick.peer !== 'clinic' && <small className="text-[10px] font-extrabold uppercase tracking-wider text-slate-500">Presence · Not in V1</small>}</div></div>
+        <button type="button" aria-label="Close quick chat" onClick={onClose} className="w-8 h-8 rounded-full text-slate-500 hover:bg-slate-200/50 flex items-center justify-center"><X size={16}/></button>
+      </div>
+      <div ref={historyPanel} className="flex-1 p-6 overflow-y-auto space-y-4 bg-slate-50/50 custom-scrollbar">
+        {error && <p role="alert">{error}</p>}
+        {older && <button onClick={loadOlder}>Load older messages</button>}
+        {thread.map(msg => <div key={msg.id} data-unread-id={msg.unread ? msg.id : undefined} className={'flex flex-col ' + (msg.sender_id === me ? 'items-end' : 'items-start')}>
+          <small className="text-[9px] text-[#9CA3AF] font-bold mb-1 px-1">{msg.sender_id === me ? 'You' : contacts.find(c => c.id === msg.sender_id)?.name || 'Former clinic member'} · {new Date(msg.created_at).toLocaleTimeString()}</small>
+          <p className={'px-4 py-2.5 rounded-[18px] max-w-[85%] text-xs font-semibold leading-relaxed shadow-sm whitespace-pre-wrap break-words ' + (msg.sender_id === me ? 'bg-[#2563EB] text-white rounded-tr-none' : 'bg-white/5 text-white border border-[#E8EDF5] rounded-tl-none')}>{msg.text}</p>
+        </div>)}
+      </div>
+      {selectable && <form className="p-4 border-t border-[#E8EDF5] bg-white/5 flex gap-2 items-center" onSubmit={e => {e.preventDefault(); void send();}}>
+        <input aria-label={'Message to ' + quick.name} className="min-w-0 flex-1 bg-slate-50 text-slate-900 placeholder:text-slate-500 border border-[#E8EDF5] rounded-2xl px-4 py-2 text-xs font-semibold outline-none focus:border-[#2563EB]" placeholder="Type your secure message..." value={draft} maxLength={2000} onChange={e => setDraft(e.target.value)}/>
+        <button aria-label="Send quick message" className="bg-[#2563EB] hover:bg-blue-700 text-white font-bold text-xs px-4 py-2 rounded-2xl shadow-sm" disabled={busy || !draft.trim()}>Send</button>
+      </form>}
+    </div></div>;
+  return <div className="grid gap-4 lg:grid-cols-[18rem_1fr] min-h-[28rem]">
+    <aside className="p-4 space-y-2 rounded-2xl border border-white/10 bg-white/5">
+      <label className="relative block"><Search size={16} className="absolute left-3 top-1/2 -translate-y-1/2 text-white/50"/><input aria-label="Search contacts" placeholder="Search staff or departments..." value={search} onChange={e => setSearch(e.target.value)}
+        className="w-full bg-white/5 border border-white/10 rounded-[12px] pl-9 pr-4 py-2.5 text-sm text-white placeholder-white/40 focus:outline-none focus:border-blue-500/50" /></label>
+      <button disabled={busy} onClick={() => choose('clinic')} className="block p-2 font-bold">Clinic announcements{unread.has('clinic') && <span aria-label={unread.get('clinic') + ' unread'}> ({unread.get('clinic')})</span>}</button>
+      {contacts.filter(c => c.name.toLowerCase().includes(search.toLowerCase())).map(c => {
+        const preview = previews.get(c.id);
+        return <button disabled={busy} key={c.id} onClick={() => choose(c.id)} aria-pressed={selected === c.id}
+          className={'w-full flex items-center gap-3 rounded-xl p-3 text-left ' + (selected === c.id ? 'bg-blue-600/20' : 'hover:bg-white/5')}>
+          <span aria-hidden="true" className="w-10 h-10 rounded-full bg-white/10 grid place-items-center font-bold">{c.name.charAt(0)}</span>
+          <span className="min-w-0 flex-1"><strong>{c.name}</strong><span className="block truncate text-xs opacity-70">
+            {preview ? (preview.sender_id === me ? 'You: ' : 'Last message: ') + preview.text : c.role}
+          </span></span>
+          {unread.has(c.id) && <span aria-label={unread.get(c.id) + ' unread'} className="rounded-full bg-blue-600 px-2 text-xs">{unread.get(c.id)}</span>}
+        </button>;
+      })}
+    </aside>
+    <section className="rounded-2xl border border-white/10 bg-white/5 p-4 flex flex-col gap-3">
+      {error && <p role="alert">{error}</p>}
+      {audience ? <><h3 className="font-bold">{selected === 'clinic' ? 'Clinic announcements' : 'Direct message'} · {audience}</h3>
+        {contact && <p className="text-xs opacity-70"><span aria-hidden="true">● </span>Presence · Not in V1</p>}
+        {older && <button onClick={loadOlder}>Load older messages</button>}
+        <div ref={historyPanel} className="flex-1 max-h-[55vh] overflow-y-auto space-y-3">
+          {thread.length === 0 && !error && <p>No messages yet.</p>}
+          {thread.map(row => <div key={row.id} data-unread-id={row.unread ? row.id : undefined} className={'max-w-[75%] rounded-2xl p-3 ' + (row.sender_id === me ? 'ml-auto bg-blue-600 text-right' : 'bg-white/5 border border-white/10')}>
+            <span className="text-xs opacity-70">{row.sender_id === me ? 'You' : contacts.find(c => c.id === row.sender_id)?.name || 'Former clinic member'}</span>
+            <p className="whitespace-pre-wrap break-words">{row.text}</p>
+            <small>{new Date(row.created_at).toLocaleString()} {row.sender_id === me && <CheckCircle2 className="inline" size={12}/>}</small>
+          </div>)}
+        </div>
+        {selectable && <form onSubmit={e => { e.preventDefault(); void send(); }} className="flex gap-2">
+          <input aria-label={'Message to ' + audience} value={draft} onChange={e => setDraft(e.target.value)}
+            placeholder={'Message to ' + audience} maxLength={2000} disabled={busy} className="flex-1 bg-white/5 p-3 rounded-xl"/>
+          <button disabled={busy || !draft.trim()} className="bg-blue-600 rounded-xl p-3 flex items-center gap-2"><Send size={16}/>{selected === 'clinic' ? 'Send to entire clinic' : 'Send privately'}</button>
+        </form>}
+      </> : <p>Select a contact or clinic announcements.</p>}
+    </section>
+  </div>;
+}

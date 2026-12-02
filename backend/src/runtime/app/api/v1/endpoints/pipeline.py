@@ -2,20 +2,26 @@
 SES-002: Internal Data Flow & Event Processing Specification
 Pipeline API — Exposes event submission, tracing, and monitoring endpoints.
 """
-from fastapi import APIRouter, HTTPException, Depends, Query, BackgroundTasks
+from app.core.authorization_errors import AuthorizationRefusal, scoped_lookup_error
+from app.api.permissions import PermissionRouter
+from fastapi import HTTPException, Depends, Query, BackgroundTasks
 from typing import Optional
 from pydantic import BaseModel, Field
 from datetime import datetime
 
 from app.services.processing_orchestrator import processing_orchestrator
 from app.api.deps import RoleChecker, get_current_user
+from app.api.case_scope import selected_clinic
+from app.db.database import get_db
+from app.models.event import OperationalEventModel
+from sqlalchemy.orm import Session
 from app.models.user import User, UserRole
 
 # Pipeline events carry no organization or clinic, so reading them (list, trace, statistics) would show
 # every tenant's events. Only the Platform Administrator may read them.
 platform_only = RoleChecker([UserRole.SYSTEM_ADMINISTRATOR.value])
 
-router = APIRouter()
+router = PermissionRouter()
 
 
 # ─────────────────────────────────────────────
@@ -63,6 +69,8 @@ class EventTraceResponse(BaseModel):
 def submit_event(
     request: EventSubmitRequest,
     background_tasks: BackgroundTasks,
+    clinic_id: str,
+    db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
     """
@@ -71,6 +79,10 @@ def submit_event(
     Accepts a raw event, queues it, and immediately returns the ID.
     The background task runs it through all 8 processing layers.
     """
+    clinic = selected_clinic(db, current_user, clinic_id)
+    for key, expected in (("org_id", clinic.org_id), ("organization_id", clinic.org_id), ("clinic_id", clinic.id)):
+        if key in request.raw_payload and request.raw_payload[key] != expected:
+            raise AuthorizationRefusal(403, "Event scope mismatch")
     try:
         if not request.raw_payload:
             raise ValueError("Payload cannot be empty")
@@ -78,7 +90,8 @@ def submit_event(
         event = processing_orchestrator.create_event(
             event_type=request.event_type,
             source=request.source,
-            raw_payload=request.raw_payload,
+            raw_payload={**request.raw_payload, "org_id": clinic.org_id, "clinic_id": clinic.id},
+            org_id=clinic.org_id, clinic_id=clinic.id,
             priority=request.priority,
             correlation_id=request.correlation_id,
             initiated_by=current_user.email,
@@ -101,6 +114,8 @@ def submit_event(
 
 @router.get("/events", summary="List recent pipeline events")
 def list_events(
+        clinic_id: str,
+        db: Session = Depends(get_db),
         limit: int = Query(
             default=50,
             le=200,
@@ -117,7 +132,8 @@ def list_events(
     Returns a paginated list of recent pipeline events.
     Supports filtering by processing state and event type.
     """
-    events = processing_orchestrator.list_events(limit=limit, state=state, event_type=event_type)
+    clinic = selected_clinic(db, current_user, clinic_id)
+    events = processing_orchestrator.list_events(limit=limit, state=state, event_type=event_type, clinic_id=clinic.id)
     return {
         "count": len(events),
         "events": events,
@@ -127,6 +143,8 @@ def list_events(
 @router.get("/events/{event_id}/trace", summary="Get full observability trace for an event")
 def get_event_trace(
     event_id: str,
+    clinic_id: str,
+    db: Session = Depends(get_db),
     current_user: User = Depends(platform_only),
 ):
     """
@@ -139,6 +157,9 @@ def get_event_trace(
     - Correlation ID for related events
     - Error details if failed
     """
+    clinic = selected_clinic(db, current_user, clinic_id)
+    if not db.query(OperationalEventModel.id).filter_by(id=event_id, clinic_id=clinic.id, org_id=clinic.org_id).first():
+        raise scoped_lookup_error(db, OperationalEventModel.id, event_id)
     trace = processing_orchestrator.get_event_trace(event_id)
     if not trace:
         raise HTTPException(status_code=404, detail=f"Event {event_id} not found")

@@ -6,6 +6,7 @@ import uuid
 from datetime import datetime, timedelta
 from unittest.mock import patch
 
+from matrix_accounts import assigned_user
 import pytest
 from fastapi.testclient import TestClient
 
@@ -13,7 +14,7 @@ from app.api.deps import get_current_user
 from app.db.database import SessionLocal
 from app.main import app
 from app.models.signal import SignalModel
-from app.models.user import User, UserRole
+from app.models.user import UserRole
 from app.schemas.service_communication import ServiceResponse, ServiceStatus
 from app.services.processing_orchestrator import ProcessingOrchestrator
 
@@ -27,6 +28,8 @@ def _ok(payload):
 
 @pytest.fixture
 def mocked_pipeline():
+    assigned_user(org="ORG-RISK", clinic="CLINIC-RISK")
+
     class Permitted:
         is_permitted = True
 
@@ -82,8 +85,7 @@ def test_pipeline_urgent_no_show_is_critical_and_missing_data_caps_it(mocked_pip
 
 def org_admin():
     # No parameters: FastAPI would otherwise read them from the request's query string.
-    return User(id=91, email="risk-admin@example.test", role=UserRole.ORGANIZATION_ADMINISTRATOR.value,
-                org_id="ORG-RISK-API", clinic_id="CLINIC-RISK-API", is_active=True)
+    return assigned_user(UserRole.ORGANIZATION_ADMINISTRATOR.value, "ORG-RISK-API", "CLINIC-RISK-API", "risk-admin@example.test")
 
 
 @pytest.fixture
@@ -209,8 +211,7 @@ def test_missing_evidence_is_searched_and_raises_one_bell_notification(stored_cl
 
 def test_evidence_retrieval_is_scoped_to_the_users_organization(stored_claim_signal):
     def outsider():
-        return User(id=92, email="other@example.test", role=UserRole.ORGANIZATION_ADMINISTRATOR.value,
-                    org_id="OTHER-ORG", clinic_id="OTHER-CLINIC", is_active=True)
+        return assigned_user(UserRole.ORGANIZATION_ADMINISTRATOR.value, "OTHER-ORG", "OTHER-CLINIC")
     app.dependency_overrides[get_current_user] = outsider
     r = client.post(f"/api/v1/signals/{stored_claim_signal}/evidence-retrieval")
     assert r.status_code == 404

@@ -1,16 +1,19 @@
+from app.core.authorization_errors import AuthorizationRefusal
+from app.api.permissions import PermissionRouter
+from app.core.access import audit_request_id
 from app.models.audit import AuditLogModel
 from app.models.user import User, UserRole, ROLE_LABELS, canonical_role
-from app.api.deps import RoleChecker
-from fastapi import APIRouter, Depends, HTTPException
+from app.api.deps import RoleChecker, get_current_user
+from fastapi import Depends, HTTPException
+from sqlalchemy import func
 from sqlalchemy.orm import Session
-from typing import List, Dict, Any
+from typing import Any, Dict, List, Optional
 from datetime import datetime
 
 from app.db.database import get_db
-from app.models.user import User  # noqa
 from app.models.encounter import EncounterModel
 
-router = APIRouter()
+router = PermissionRouter()
 
 
 def require_super_admin(email: str, db: Session):
@@ -20,12 +23,12 @@ def require_super_admin(email: str, db: Session):
         User.role == UserRole.SYSTEM_ADMINISTRATOR.value
     ).first()
     if not user:
-        raise HTTPException(status_code=403, detail="Super admin access required.")
+        raise AuthorizationRefusal(status_code=403, detail="Super admin access required.")
     return user
 
 
 @router.get("/stats")
-def get_platform_stats(db: Session = Depends(get_db)):
+def get_platform_stats(org_id: Optional[str] = None, db: Session = Depends(get_db), actor: User = Depends(get_current_user)):
     """
     Platform-wide statistics for the Platform Administrator, counted from the database.
     """
@@ -33,10 +36,18 @@ def get_platform_stats(db: Session = Depends(get_db)):
     from app.models.organization import OrganizationModel
     from app.core.access import CLINIC_BOUND
     users = db.query(User).filter(User.role != UserRole.SYSTEM_ADMINISTRATOR.value).all()
-    encounters = db.query(EncounterModel.billing_status, EncounterModel.copay).all()
-
-    paid = [c for s, c in encounters if s == "Paid"]
-    platform_revenue = sum(c or 0 for c in paid)
+    counts = dict(db.query(EncounterModel.billing_status, func.count(EncounterModel.id))
+                  .group_by(EncounterModel.billing_status).all())
+    platform_revenue = None
+    if org_id:
+        from app.api.permissions import effective_permissions
+        if "financial_reports.get_owner_summary" not in effective_permissions(db, actor):
+            raise AuthorizationRefusal(403, "Access denied")
+        if not db.get(OrganizationModel, org_id):
+            raise HTTPException(404, "Organization not found")
+        scoped_paid = db.query(EncounterModel.copay).join(ClinicModel, ClinicModel.id == EncounterModel.clinic_id).filter(
+            ClinicModel.org_id == org_id, EncounterModel.billing_status == "Paid")
+        platform_revenue = sum(amount or 0 for amount, in scoped_paid)
     orgs = db.query(OrganizationModel).all()
     return {
         "total_organizations": len(orgs),
@@ -45,14 +56,14 @@ def get_platform_stats(db: Session = Depends(get_db)):
         "total_clinics": db.query(ClinicModel).count(),
         "active_clinics": db.query(ClinicModel).filter(ClinicModel.status == "Active").count(),
         "total_doctors": len([u for u in users if canonical_role(u.role) in CLINIC_BOUND]),
-        "total_patients": len(encounters),
+        "total_patients": sum(counts.values()),
         "active_users": len([u for u in users if u.is_active]),
         "pending_invitations": len([u for u in users if not u.is_active and not u.hashed_password]),
-        "paid_claims": len(paid),
-        "pending_claims": len([1 for s, _ in encounters if s == "Pending"]),
-        "denied_claims": len([1 for s, _ in encounters if s == "Claim Denied"]),
-        "platform_revenue": round(platform_revenue, 2),
-        "platform_revenue_formatted": f"${platform_revenue:,.2f}",
+        "paid_claims": counts.get("Paid", 0),
+        "pending_claims": counts.get("Pending", 0),
+        "denied_claims": counts.get("Claim Denied", 0),
+        "platform_revenue": round(platform_revenue, 2) if platform_revenue is not None else None,
+        "platform_revenue_formatted": f"${platform_revenue:,.2f}" if platform_revenue is not None else None,
         # No usage meter is connected; the screen says so instead of showing an estimate.
         "ai_token_usage_today": "Not measured",
         "generated_at": datetime.utcnow().isoformat() + "Z"
@@ -99,7 +110,7 @@ def toggle_user_status(user_id: int, db: Session = Depends(get_db),
     if not user:
         raise HTTPException(status_code=404, detail="User not found")
     if user.role == UserRole.SYSTEM_ADMINISTRATOR.value:
-        raise HTTPException(status_code=403, detail="Cannot deactivate super admin")
+        raise AuthorizationRefusal(status_code=403, detail="Cannot deactivate super admin")
     if not user.is_active and not user.hashed_password:
         raise HTTPException(status_code=409, detail="This user has not accepted the invitation yet")
     user.is_active = not user.is_active
@@ -115,14 +126,14 @@ def toggle_user_status(user_id: int, db: Session = Depends(get_db),
 
 @router.post("/users/invite")
 def invite_clinic_user(payload: Dict[str, Any], db: Session = Depends(get_db),
+                       correlation_id: str = Depends(audit_request_id),
                        actor: User = Depends(RoleChecker([UserRole.SYSTEM_ADMINISTRATOR.value]))):
     """
     The Platform Administrator invites an organization's administrator (or another approved role).
-    The organization is chosen by id, or created from its name when it does not exist yet. No password
+    Existing organizations are selected by ID. The legacy Create Tenant form supplies a new name. No password
     is set or shown: the user receives an invitation link, accepts the terms and chooses a password.
     """
     from datetime import timedelta
-    from sqlalchemy import func
     from app.core import passwords
     from app.core.access import ASSIGNABLE, record
     from app.core.config import settings as app_config
@@ -139,25 +150,13 @@ def invite_clinic_user(payload: Dict[str, Any], db: Session = Depends(get_db),
     if db.query(User).filter(User.email == email).first():
         raise HTTPException(status_code=409, detail="User with this email already exists")
 
-    org = None
-    if payload.get("org_id"):
-        org = db.query(OrganizationModel).filter(OrganizationModel.id == payload["org_id"]).first()
-        if org is None:
-            raise HTTPException(status_code=404, detail="Organization not found")
-    else:
-        org_name = (payload.get("organization") or payload.get("clinic_name") or "").strip()
-        if not org_name:
-            raise HTTPException(status_code=400, detail="Choose or name the organization")
-        org = db.query(OrganizationModel).filter(func.lower(OrganizationModel.name) == org_name.lower()).first()
-        if org is None:
-            now = datetime.utcnow()
-            org = OrganizationModel(name=org_name, status="Active", time_zone="UTC", created_date=now, updated_at=now)
-            db.add(org)
-            db.flush()
-            record(db, actor, "ORGANIZATION_CREATED", "Organization", org_id=org.id, target_type="organization",
-                   target_id=org.id, detail=f"name: {org_name!r} (with an invitation)")
-    if (org.status or "").lower() == "suspended":
-        raise HTTPException(status_code=409, detail="The organization is suspended")
+    if not payload.get("org_id"):
+        raise HTTPException(422, "Select an existing organization by ID before inviting its administrator")
+    org = db.get(OrganizationModel, payload["org_id"])
+    if org is None:
+        raise HTTPException(404, "Organization not found")
+    if (org.status or "").lower() != "active":
+        raise HTTPException(409, "Invitations require an active organization")
     clinic_id = _clinic_for_role(db, actor, role, org.id, payload.get("clinic_id"))
 
     new_user = User(email=email, hashed_password="", full_name=full_name, role=role, is_active=False,
@@ -167,7 +166,7 @@ def invite_clinic_user(payload: Dict[str, Any], db: Session = Depends(get_db),
     _, code, token = passwords.issue(db, email, "invite",
                                      timedelta(hours=int(getattr(app_config, "INVITE_EXPIRE_HOURS", 72))))
     record(db, actor, "USER_INVITED", "Administration", org_id=org.id, clinic_id=clinic_id, target_type="user",
-           target_id=new_user.id, detail=f"{email} as {role}")
+           target_id=new_user.id, detail=f"{email} as {role}", correlation_id=correlation_id)
     db.commit()
     db.refresh(new_user)
     sent = _send_invitation(new_user, code, token, actor)
@@ -178,11 +177,11 @@ def invite_clinic_user(payload: Dict[str, Any], db: Session = Depends(get_db),
 
 
 @router.get("/encounters/summary")
-def get_all_encounters_summary(db: Session = Depends(get_db)) -> List[Dict[str, Any]]:
+def get_all_encounters_summary(clinic_id: str, db: Session = Depends(get_db)) -> List[Dict[str, Any]]:
     """
     Summary of all patient encounters across the platform.
     """
-    encounters = db.query(EncounterModel).all()
+    encounters = db.query(EncounterModel).filter_by(clinic_id=clinic_id).all()
     return [
         {
             "id": e.id,

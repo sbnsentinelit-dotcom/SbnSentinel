@@ -1,4 +1,3 @@
-import os
 import subprocess
 import sys
 from pathlib import Path
@@ -13,8 +12,6 @@ def print_header(title):
 
 def check_env_vars():
     print_header("Verifying Environment Variables")
-    required_vars = ["SECRET_KEY", "DATABASE_URL"]
-
     # Simple check if a .env exists (could also parse it)
     env_path = Path(".env")
     if not env_path.exists():
@@ -28,7 +25,8 @@ def check_env_vars():
 def run_linters():
     print_header("Running Static Analysis (Flake8)")
     try:
-        result = subprocess.run(["flake8", "app/", "tests/"], capture_output=True, text=True)
+        result = subprocess.run([sys.executable, "-m", "flake8", "src/runtime/app", "tests"],
+                                cwd=Path(__file__).resolve().parents[1], capture_output=True, text=True)
         if result.returncode != 0:
             print(f"❌ CRITICAL: Linter failed.\n{result.stdout}")
             return False
@@ -42,7 +40,8 @@ def run_linters():
 def run_tests():
     print_header("Running Automated Tests (Pytest)")
     try:
-        result = subprocess.run(["pytest", "tests/unit/", "-q"], capture_output=True, text=True)
+        result = subprocess.run([sys.executable, "-m", "pytest", "tests/unit/", "-q"],
+                                cwd=Path(__file__).resolve().parents[1], capture_output=True, text=True)
         if result.returncode != 0:
             print(f"❌ CRITICAL: Unit tests failed.\n{result.stdout}")
             return False
@@ -58,6 +57,8 @@ def main():
 
     checks = [
         check_env_vars(),
+        subprocess.run([sys.executable, str(Path(__file__).with_name("ms003_profile_review.py"))]).returncode == 0,
+        subprocess.run([sys.executable, str(Path(__file__).with_name("ms004_clinic_review.py"))]).returncode == 0,
         run_linters(),
         run_tests()
     ]

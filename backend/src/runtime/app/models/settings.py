@@ -1,4 +1,4 @@
-from sqlalchemy import Column, Index, Integer, String, Boolean, text
+from sqlalchemy import Column, Index, Integer, JSON, String, Boolean, text
 from app.db.database import Base
 
 
@@ -23,6 +23,9 @@ class SettingsModel(Base):
     timezone = Column(String, default="Eastern Time (US & Canada)")
     open_time = Column(String, default="08:00")
     close_time = Column(String, default="20:00")
+    date_format = Column(String, nullable=False, default="YYYY-MM-DD", server_default="YYYY-MM-DD")
+    time_format = Column(String, nullable=False, default="24h", server_default="24h")
+    preferred_connector_types = Column(JSON, nullable=False, default=list, server_default="[]")
     language = Column(String, default="en")
     theme_mode = Column(String, default="system")
 
@@ -42,5 +45,5 @@ class SettingsModel(Base):
     reminder_interval = Column(String, default="24h")
 
     # Billing
-    active_plan = Column(String, default="professional")
-    payment_card = Column(String, default="Visa ending in 4242")
+    active_plan = Column(String)
+    payment_card = Column(String)

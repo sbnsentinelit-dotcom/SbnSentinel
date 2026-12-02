@@ -1,4 +1,6 @@
 from fastapi import FastAPI
+from fastapi.responses import JSONResponse
+from sqlalchemy.exc import IntegrityError
 from app.api.endpoints import jwks
 from starlette.middleware.cors import CORSMiddleware
 
@@ -29,6 +31,15 @@ def create_app() -> FastAPI:
         description="Core Intelligence Backend for SBN Sentinel Revenue Architecture."
     )
 
+    @app.exception_handler(IntegrityError)
+    async def tenant_write_refused(request, exc):
+        message = str(exc.orig).splitlines()[0]
+        if message == "Archived organization is read-only":
+            return JSONResponse({"detail": message}, status_code=409)
+        if message == "Tenant organization is required":
+            return JSONResponse({"detail": message}, status_code=422)
+        raise exc
+
     # Set all CORS enabled origins
     app.add_middleware(
         CORSMiddleware,
@@ -36,6 +47,7 @@ def create_app() -> FastAPI:
         allow_credentials=False,
         allow_methods=["*"],
         allow_headers=["*"],
+        expose_headers=["X-Total-Count", "X-Correlation-ID"],
     )
 
     # Mount JWKS directly on app — public URL is /.well-known/jwks.json (NOT under /api/v1)
@@ -53,6 +65,22 @@ def create_app() -> FastAPI:
     @app.on_event("startup")
     def seed_data():
         run_startup_seeding()
+
+    @app.on_event("startup")
+    async def start_clinic_delivery():
+        import asyncio
+        import os
+        import sys
+        from app.services.clinic_delivery import run_worker
+        if "pytest" not in sys.modules and os.environ.get("TESTING") != "1":
+            app.state.delivery_stop = asyncio.Event()
+            app.state.delivery_task = asyncio.create_task(run_worker(app.state.delivery_stop))
+
+    @app.on_event("shutdown")
+    async def stop_clinic_delivery():
+        if getattr(app.state, "delivery_task", None):
+            app.state.delivery_stop.set()
+            await app.state.delivery_task
 
     return app
 

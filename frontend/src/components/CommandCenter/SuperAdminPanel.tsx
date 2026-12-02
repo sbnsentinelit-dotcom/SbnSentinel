@@ -1,3 +1,5 @@
+import { OrganizationProfile } from './OrganizationProfile';
+import Link from 'next/link';
 import { fetchWithAuth } from '@/utils/fetchWithAuth';
 import React, { useState, useEffect } from 'react';
 import {
@@ -8,25 +10,71 @@ import {
 import { Button } from '@/components/UI/Button';
 
 interface SuperAdminProps {
+  canReadInvoices?: boolean;
   onLogout: () => void;
   user: any;
 }
 
-export const SuperAdminPanel: React.FC<SuperAdminProps> = ({ onLogout, user }) => {
+function DirectorySelect({label,value,options,onChange}: {
+  label: string; value: string; options: [string,string][]; onChange: (value: string) => void;
+}) {
+  return <select aria-label={label} value={value} onChange={e => onChange(e.target.value)}
+    className="rounded-2xl border border-white/10 bg-[var(--color-surface)] px-3 py-2">
+    {options.map(([id,text]) => <option key={id} value={id}>{text}</option>)}
+  </select>;
+}
+
+export const SuperAdminPanel: React.FC<SuperAdminProps> = ({ onLogout, user, canReadInvoices = false }) => {
   const [activeTab, setActiveTab] = useState('overview');
   const [stats, setStats] = useState<any>(null);
+  const [financeOrg, setFinanceOrg] = useState('');
+  const [revenue, setRevenue] = useState<string | null>(null);
+  useEffect(() => {
+    let active = true;
+    setRevenue(null);
+    if (financeOrg) fetchWithAuth('/api/v1/super-admin/stats?org_id=' + encodeURIComponent(financeOrg))
+      .then(r => r.json()).then(data => { if (active) setRevenue(data.platform_revenue_formatted); })
+      .catch(() => { if (active) setRevenue(null); });
+    return () => { active = false; };
+  }, [financeOrg]);
+  type InvoiceRow = { id: string; date: string | null; amount: number; currency: string; status: string };
+  const [invoiceResult, setInvoiceResult] = useState<{ org: string; rows?: InvoiceRow[] } | null>(null);
+  useEffect(() => {
+    let active = true;
+    setInvoiceResult(null);
+    if (activeTab === 'billing' && financeOrg && canReadInvoices) {
+      fetchWithAuth('/api/v1/billing/invoices?org_id=' + encodeURIComponent(financeOrg))
+        .then(async res => {
+          if (!res.ok) throw new Error();
+          const rows: InvoiceRow[] = await res.json();
+          if (active) setInvoiceResult({ org: financeOrg, rows });
+        }).catch(() => { if (active) setInvoiceResult({ org: financeOrg }); });
+    }
+    return () => { active = false; };
+  }, [financeOrg, activeTab, canReadInvoices]);
   const [clinics, setClinics] = useState<any[]>([]);
+  const financeSelector = <label className="mt-2 inline-flex max-w-full flex-wrap items-center gap-2 rounded-[16px] border border-white/10 bg-white/5 px-3 py-2 text-xs font-bold text-white">
+    <Building2 aria-hidden="true" className="h-4 w-4 shrink-0 text-white/70" />Financial organization
+    <select value={financeOrg} onChange={e => { setRevenue(null); setFinanceOrg(e.target.value); }} className="min-w-0 max-w-full cursor-pointer bg-transparent focus-visible:outline-2">
+      <option className="bg-[var(--color-surface)]" value="">Select organization</option>{clinics.map(c => <option className="bg-[var(--color-surface)]" key={c.id} value={c.id}>{c.name}</option>)}
+    </select>
+  </label>;
   const [usersList, setUsersList] = useState<any[]>([]);
   const [isLoading, setIsLoading] = useState(true);
   // Each part of the panel loads on its own: one failing request shows its own error and never
   // empties the other lists.
   const [loadErrors, setLoadErrors] = useState<Record<string, string>>({});
   const noteError = (part: string, e: any) => setLoadErrors(prev => ({ ...prev, [part]: e?.message || 'could not be loaded' }));
-  const [editingOrg, setEditingOrg] = useState<{ id: string; name: string; time_zone: string } | null>(null);
+  const [profile, setProfile] = useState<{id?: string} | null>(null);
   const [orgMsg, setOrgMsg] = useState('');
-  const [isInviteOpen, setIsInviteOpen] = useState(false);
-  const [inviteForm, setInviteForm] = useState({ email: '', full_name: '', clinic_name: '', plan: 'Pro' });
-  const [inviteMsg, setInviteMsg] = useState('');
+  const [loadingOrgs, setLoadingOrgs] = useState(true);
+  const [directoryVersion, setDirectoryVersion] = useState(0);
+  const [search, setSearch] = useState('');
+  const [filterStatus, setFilterStatus] = useState('');
+  const [country, setCountry] = useState('');
+  const [sort, setSort] = useState('name');
+  const [changingId, setChangingId] = useState('');
+  const [restore, setRestore] = useState<{id: string; name: string; reason: string} | null>(null);
   const [maintenanceMode, setMaintenanceMode] = useState(false);
   const [auditLogs, setAuditLogs] = useState<any[]>([]);
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
@@ -46,16 +94,14 @@ export const SuperAdminPanel: React.FC<SuperAdminProps> = ({ onLogout, user }) =
           noteError(part, e);
         }
       };
-      let users: any[] = [];
       await Promise.all([
         load('stats', '/api/v1/super-admin/stats', setStats),
-        load('users', '/api/v1/super-admin/users', (u) => { users = u; setUsersList(u); }),
+        load('users', '/api/v1/super-admin/users', setUsersList),
         load('approvals', '/api/v1/super-admin/pending-approvals', setPendingApprovals),
         load('audit', '/api/v1/super-admin/audit-logs', setAuditLogs),
         load('health', '/api/v1/pasme/health', (h) => { setPasmeHealth(h); setMaintenanceMode(h.maintenance_mode); }),
         load('rules', '/api/v1/pasme/rules', setPasmeRules),
       ]);
-      await loadTenants(users);
       setIsLoading(false);
     };
     fetchData();
@@ -63,44 +109,25 @@ export const SuperAdminPanel: React.FC<SuperAdminProps> = ({ onLogout, user }) =
 
   }, []);
 
-  // Organizations (tenants) with their administrator, user count and status, from the server.
-  const loadTenants = async (users?: any[]) => {
-    try {
-      const orgs = await (await fetchWithAuth(`${process.env.NEXT_PUBLIC_BACKEND_URL}/api/v1/organizations`)).json();
-      const people = users || usersList;
-      setClinics(orgs.map((o: any) => {
-        const owner = people.find((x: any) => x.org_id === o.id && x.role === 'Organization Administrator');
-        return { id: o.id, name: o.name, owner: owner ? owner.full_name : '—', plan: '', status: o.status,
-                 usersCount: o.users, clinicsCount: o.clinics, time_zone: o.time_zone };
-      }));
-    } catch (e) {
-      console.error('Failed to load organizations', e);
-      noteError('tenants', e);
-    }
-  };
+  useEffect(() => {
+    let active = true;
+    setLoadingOrgs(true);
+    setLoadErrors(old => ({ ...old, tenants: '' }));
+    fetchWithAuth('/api/v1/organizations').then(r => r.json()).then(rows => {
+      if (active) setClinics(rows);
+    }).catch(e => { if (active) noteError('tenants', e); })
+      .finally(() => { if (active) setLoadingOrgs(false); });
+    return () => { active = false; };
+  }, [directoryVersion]);
 
-  const handleInvite = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setInviteMsg('');
-    try {
-      const res = await fetchWithAuth(`${process.env.NEXT_PUBLIC_BACKEND_URL}/api/v1/super-admin/users/invite`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(inviteForm)
-      });
-      const data = await res.json();
-      setInviteMsg(data.email_sent
-        ? `✅ Invitation sent to ${data.email}. The owner accepts the terms and sets a password from the link.`
-        : `⚠ Invitation created for ${data.email}, but the email could not be delivered.`);
-      const usersRes = await fetchWithAuth(`${process.env.NEXT_PUBLIC_BACKEND_URL}/api/v1/super-admin/users`);
-      const u = await usersRes.json();
-      setUsersList(u);
-      await loadTenants(u);
-      setTimeout(() => setIsInviteOpen(false), 2500);
-    } catch (e: any) {
-      setInviteMsg(`❌ ${e?.message || 'Invitation was not created.'}`);
-    }
-  };
+  const directory = clinics.filter(o =>
+    (!filterStatus || o.status === filterStatus) && (!country || o.country === country) &&
+    [o.name, o.organization_code].some(v => (v || '').toLowerCase().includes(search.trim().toLowerCase()))
+  ).sort((a,b) => {
+    const key = sort.endsWith('created') ? 'created_at' : 'name';
+    const order = (a[key] || '').localeCompare(b[key] || '') || a.id.localeCompare(b.id);
+    return sort.startsWith('-') ? -order : order;
+  });
 
   const toggleUserStatus = async (userId: number) => {
     try {
@@ -116,39 +143,18 @@ export const SuperAdminPanel: React.FC<SuperAdminProps> = ({ onLogout, user }) =
     }
   };
 
-  const saveOrganization = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!editingOrg) return;
-    setOrgMsg('');
+  const changeStatus = async (id: string, action: string, reason?: string) => {
+    if (changingId) return;
+    setChangingId(id); setOrgMsg('');
     try {
-      const res = await fetchWithAuth(`${process.env.NEXT_PUBLIC_BACKEND_URL}/api/v1/organizations/${editingOrg.id}`, {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name: editingOrg.name, time_zone: editingOrg.time_zone })
+      const response = await fetchWithAuth('/api/v1/organizations/' + encodeURIComponent(id) + '/' + action, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(reason ? { reason } : {}),
       });
-      const updated = await res.json();
-      setClinics(clinics.map(c => c.id === updated.id ? { ...c, name: updated.name, time_zone: updated.time_zone } : c));
-      setEditingOrg(null);
-    } catch (err: any) {
-      setOrgMsg(err?.message || 'The organization was not saved.');
-    }
-  };
-
-  const toggleClinicStatus = async (orgId: string) => {
-    const org = clinics.find(c => c.id === orgId);
-    if (!org) return;
-    const action = org.status === 'Active' ? 'suspend' : 'activate';
-    try {
-      const res = await fetchWithAuth(`${process.env.NEXT_PUBLIC_BACKEND_URL}/api/v1/organizations/${orgId}/${action}`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({})
-      });
-      const updated = await res.json();
-      setClinics(clinics.map(c => c.id === orgId ? { ...c, status: updated.status } : c));
-    } catch (e) {
-      console.error('Organization status was not changed', e);
-    }
+      const updated = await response.json();
+      setClinics(rows => rows.map(row => row.id === id ? updated : row));
+      setRestore(null);
+    } catch (e) { setOrgMsg(e instanceof Error ? e.message : 'Status could not be saved.'); }
+    finally { setChangingId(''); }
   };
 
   const togglePasmeRule = async (ruleId: string) => {
@@ -181,15 +187,6 @@ export const SuperAdminPanel: React.FC<SuperAdminProps> = ({ onLogout, user }) =
       console.error(e);
     }
   };
-
-  if (isLoading) {
-    return (
-      <div className="min-h-screen w-full bg-[var(--color-canvas)] flex flex-col gap-4 items-center justify-center">
-        <div className="w-10 h-10 border-4 border-slate-700 border-t-[#6C4CF6] rounded-full animate-spin"></div>
-        <span className="text-white/70 font-medium text-lg">Initializing Super Admin environment...</span>
-      </div>
-    );
-  }
 
   return (
     <div className="flex h-screen bg-[var(--color-surface)] text-white font-sans overflow-hidden w-full absolute inset-0 p-3 gap-3">
@@ -260,6 +257,9 @@ export const SuperAdminPanel: React.FC<SuperAdminProps> = ({ onLogout, user }) =
         </div>
 
         <div className="p-4 border-t border-white/10">
+          <Link href="/dashboard?view=finance" className="block px-4 py-3 text-sm font-bold">
+            Financial reports &amp; billing
+          </Link>
           <button onClick={onLogout} className="w-full flex items-center gap-3 px-4 py-3 rounded-2xl text-sm font-bold text-rose-500 hover:bg-rose-500/10 transition-colors">
             <LogOut className="w-4 h-4" /> Sign Out
           </button>
@@ -299,7 +299,8 @@ export const SuperAdminPanel: React.FC<SuperAdminProps> = ({ onLogout, user }) =
         <div className="flex-1 overflow-auto p-8 relative z-0 custom-scrollbar">
 
           {/* Overview Tab */}
-          {activeTab === 'overview' && (
+          {activeTab === 'overview' && isLoading && <p role="status">Loading overview…</p>}
+          {activeTab === 'overview' && !isLoading && (
             <div className="space-y-8 animate-in fade-in duration-500 max-w-[1400px] mx-auto">
               <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-6">
                 <div className="bg-gradient-to-br from-[var(--color-surface-raised)] to-[var(--color-surface)] p-6 rounded-2xl border border-white/10 border border-white/10 shadow-sm">
@@ -321,7 +322,7 @@ export const SuperAdminPanel: React.FC<SuperAdminProps> = ({ onLogout, user }) =
                     <DollarSign className="w-5 h-5" />
                   </div>
                   <p className="text-xs text-white/60 font-bold uppercase tracking-wider">Platform Revenue MRR</p>
-                  <p className="text-3xl font-black text-white mt-1">{(stats?.platform_revenue_formatted || '$0.00')}</p>
+                  <p className="text-3xl font-black text-white mt-1">{revenue ?? (financeOrg ? 'Unavailable' : 'Select organization')}</p>{financeSelector}
                 </div>
                 <div className="bg-gradient-to-br from-[var(--color-surface-raised)] to-[var(--color-surface)] p-6 rounded-2xl border border-white/10 border border-white/10 shadow-sm">
                   <div className="w-10 h-10 rounded-2xl bg-purple-500/20 text-purple-400 flex items-center justify-center mb-4">
@@ -460,77 +461,49 @@ export const SuperAdminPanel: React.FC<SuperAdminProps> = ({ onLogout, user }) =
             <div className="bg-white/5 border border-white/10 rounded-2xl shadow-sm animate-in fade-in max-w-[1400px] mx-auto">
               <div className="p-6 border-b border-white/10 flex justify-between items-center">
                 <div>
-                  <h3 className="text-base font-bold text-white">Registered Clinics (Tenants)</h3>
-                  <p className="text-sm text-white/60 mt-1">Manage isolated workspaces and subscriptions.</p>
+                  <h3 className="text-base font-bold text-white">Registered organizations</h3>
+                  <p className="text-sm text-white/60 mt-1">Manage organization profiles and access.</p>
                 </div>
-                <Button onClick={() => setIsInviteOpen(true)} variant="secondary" className="shadow-sm">
-                  + Add Clinic
+                <Button onClick={() => setProfile({})} variant="secondary" className="shadow-sm">
+                  + Add organization
                 </Button>
               </div>
 
-              {loadErrors.tenants && (
-                <p role="alert" className="mx-6 mt-4 p-3 rounded-2xl text-sm font-bold bg-rose-500/10 text-rose-300 border border-rose-500/30">
-                  Organizations could not be loaded: {loadErrors.tenants}
-                </p>
-              )}
-              {clinics.length === 0 && !loadErrors.tenants ? (
-                <div className="p-12 text-center text-white/60 font-medium">
-                  <Building2 className="w-12 h-12 mx-auto mb-4 text-white/60" />
-                  <p>No clinics registered yet.</p>
-                  <button onClick={() => setIsInviteOpen(true)} className="text-[var(--color-accent)] font-bold mt-2 hover:underline">Register your first clinic</button>
-                </div>
-              ) : (
-                <div className="overflow-x-auto">
-                  <table className="w-full text-left border-collapse">
-                    <thead>
-                      <tr className="bg-white/10 text-[11px] uppercase tracking-wider text-white/60 font-bold">
-                        <th className="p-4 border-b border-white/10">Clinic Name</th>
-                        <th className="p-4 border-b border-white/10">Owner</th>
-                        <th className="p-4 border-b border-white/10">Users</th>
-                        <th className="p-4 border-b border-white/10">Plan</th>
-                        <th className="p-4 border-b border-white/10">Status</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {clinics.map((c, i) => (
-                        <tr key={i} className="hover:bg-white/10 transition-colors cursor-pointer border-b border-white/10 last:border-0 cursor-pointer">
-                          <td className="p-4">
-                            <div className="flex flex-wrap items-center gap-2 sm:gap-3 w-full md:w-auto">
-                              <div className="w-8 h-8 rounded bg-white/10 flex items-center justify-center font-bold text-white/70 text-xs">
-                                {c.name.charAt(0)}
-                              </div>
-                              <span className="text-sm font-bold text-white">{c.name}</span>
-                            </div>
-                          </td>
-                          <td className="p-4 text-sm font-medium text-white/70">{c.owner}</td>
-                          <td className="p-4 text-sm font-medium text-white/70">{c.usersCount} Active</td>
-                          <td className="p-4">
-                            <button
-                              onClick={() => toggleClinicStatus(c.id)}
-                              title={c.status === 'Active' ? 'Suspend this organization' : 'Activate this organization'}
-                              aria-label={`${c.status === 'Active' ? 'Suspend' : 'Activate'} ${c.name}`}
-                              className={`px-2.5 py-1 text-[10px] font-bold rounded-full uppercase tracking-wider transition-colors border ${c.status === 'Active'
-                                  ? 'bg-emerald-500/20 text-emerald-400 border-emerald-500/30 hover:bg-emerald-500/30'
-                                  : 'bg-rose-500/20 text-rose-400 border-rose-500/30 hover:bg-rose-500/30'
-                                }`}
-                            >
-                              {c.status}
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => { setOrgMsg(''); setEditingOrg({ id: c.id, name: c.name, time_zone: c.time_zone || 'UTC' }); }}
-                              aria-label={`Edit ${c.name}`}
-                              className="ml-2 px-2.5 py-1 text-[10px] font-bold rounded-full uppercase tracking-wider border border-white/20 text-white/70 hover:text-white hover:bg-white/10"
-                            >
-                              Edit
-                            </button>
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              )}
+              <div className="flex flex-wrap items-center gap-3 p-4 border-b border-white/10 text-sm">
+                <input aria-label="Search organizations" className="rounded-2xl border border-white/10 bg-white/5 px-4 py-2" placeholder="Search name or code" value={search} onChange={e => setSearch(e.target.value)} />
+                <DirectorySelect label="Status" value={filterStatus} onChange={setFilterStatus}
+                  options={[['','All statuses'],['Draft','Draft'],['Active','Active'],['Suspended','Suspended'],['Archived','Archived']]} />
+                <DirectorySelect label="Country" value={country} onChange={setCountry}
+                  options={[['','All countries'],['AE','United Arab Emirates'],['GB','United Kingdom'],['US','United States']]} />
+                <DirectorySelect label="Sort" value={sort} onChange={setSort}
+                  options={[['name','Name A–Z'],['-name','Name Z–A'],['-created','Newest first'],['created','Oldest first']]} />
+              </div>
+              {orgMsg && <p role="alert" className="m-4 text-rose-300">{orgMsg}</p>}
+              {loadingOrgs ? <p role="status" className="p-6">Loading organizations…</p> : loadErrors.tenants ?
+                <div role="alert" className="p-6 text-rose-300">{loadErrors.tenants} <Button onClick={() => setDirectoryVersion(v => v+1)}>Retry</Button></div> :
+                !directory.length ? <div className="p-12 text-center text-white/60">{clinics.length ? 'No matching organizations.' : 'No organizations registered yet.'}</div> :
+                <div className="overflow-x-auto"><table className="w-full text-left border-collapse">
+                  <thead><tr className="bg-white/10 text-[11px] uppercase tracking-wider text-white/60 font-bold">
+                    {['Organization name','Owner','Country','Clinics','Users','Created','Status','Actions'].map(label =>
+                      <th key={label} className="p-4 border-b border-white/10">{label}</th>)}
+                  </tr></thead>
+                  <tbody>{directory.map(o => <tr key={o.id} className="hover:bg-white/10 transition-colors border-b border-white/10 last:border-0 text-sm">
+                    <td className="p-4 font-bold"><button onClick={() => setProfile({id:o.id})} className="hover:underline">{o.name}</button></td>
+                    <td className="p-4">{usersList.find(u => u.org_id === o.id && u.role === 'Organization Administrator')?.full_name || (loadErrors.users ? 'Unavailable' : '—')}</td>
+                    <td className="p-4">{o.country || '—'}</td><td className="p-4">{o.clinics}</td><td className="p-4">{o.users}</td>
+                    <td className="p-4">{o.created_at ? new Date(o.created_at).toLocaleDateString() : '—'}</td>
+                    <td className="p-4"><span className={'px-2.5 py-1 rounded-full text-xs font-bold ' + (o.status === 'Active' ? 'bg-emerald-500/20 text-emerald-400' : 'bg-white/10 text-white/70')}>{o.status}</span></td>
+                    <td className="p-4"><div className="flex gap-2">
+                      <Button size="sm" variant="secondary" aria-label={(o.status === 'Archived' ? 'View ' : 'Edit ') + o.name} onClick={() => setProfile({id:o.id})}>{o.status === 'Archived' ? 'View' : 'Edit'}</Button>
+                      {(o.status === 'Draft' || o.status === 'Suspended') && <Button size="sm" variant="secondary" disabled={!!changingId}
+                        onClick={() => { if (window.confirm('Archive ' + o.name + '? Business records will become read-only.')) void changeStatus(o.id,'archive'); }}>Archive</Button>}
+                      {o.status === 'Archived' && <Button size="sm" variant="secondary" disabled={!!changingId}
+                        onClick={() => {setOrgMsg(''); setRestore({id:o.id,name:o.name,reason:''});}}>Restore</Button>}
+                      {o.status !== 'Archived' && <Button size="sm" variant="secondary" disabled={!!changingId}
+                        onClick={() => changeStatus(o.id,o.status === 'Active' ? 'suspend' : 'activate')}>{o.status === 'Active' ? 'Suspend' : 'Activate'}</Button>}
+                    </div></td>
+                  </tr>)}</tbody>
+                </table></div>}
             </div>
           )}
 
@@ -621,7 +594,7 @@ export const SuperAdminPanel: React.FC<SuperAdminProps> = ({ onLogout, user }) =
               <div className="grid grid-cols-1 md:grid-cols-3 gap-6 mb-8">
                 <div className="p-5 bg-gradient-to-br from-gray-900 to-gray-800 rounded-2xl text-white shadow-lg">
                   <p className="text-white/50 text-xs font-bold uppercase tracking-wider mb-1">Stripe MRR</p>
-                  <p className="text-3xl font-black">{stats?.platform_revenue_formatted || '$0.00'}</p>
+                  <p className="text-3xl font-black">{revenue ?? (financeOrg ? 'Unavailable' : 'Select organization')}</p>{financeSelector}
                 </div>
                 <div className="p-5 border border-white/10 rounded-2xl">
                   <p className="text-white/60 text-xs font-bold uppercase tracking-wider mb-1">Pending Payouts</p>
@@ -632,21 +605,24 @@ export const SuperAdminPanel: React.FC<SuperAdminProps> = ({ onLogout, user }) =
                   <p className="text-3xl font-black text-rose-500">0</p>
                 </div>
               </div>
-              <h4 className="text-sm font-bold text-white mb-4">Recent Invoices</h4>
-              <div className="space-y-3">
-                {[1, 2, 3].map(i => (
-                  <div key={i} className="flex justify-between items-center p-4 border border-white/10 rounded-2xl">
-                    <div>
-                      <p className="text-sm font-bold text-white">INV-2026-00{i}</p>
-                      <p className="text-xs text-white/60">City Heart Clinic • Pro Plan</p>
-                    </div>
-                    <div className="text-right">
-                      <p className="text-sm font-bold text-white">$299.00</p>
-                      <p className="text-[10px] font-bold text-emerald-600 bg-emerald-50 px-2 py-0.5 rounded-full inline-block mt-1 uppercase">Paid</p>
-                    </div>
-                  </div>
-                ))}
-              </div>
+              {canReadInvoices && <>
+                <h4 className="text-sm font-bold text-white mb-4">Recent Invoices</h4>
+                <div className="space-y-3">
+                  {!financeOrg ? <p>Select an organization to view its invoices.</p>
+                    : invoiceResult?.org !== financeOrg ? <p>Loading invoices…</p>
+                    : !invoiceResult.rows ? <p role="alert">Unable to load invoices.</p>
+                    : invoiceResult.rows.length === 0 ? <p>No invoices for this organization.</p>
+                    : invoiceResult.rows.slice(0, 3).map(invoice => (
+                      <div key={invoice.id} className="flex justify-between items-center p-4 border border-white/10 rounded-2xl">
+                        <div><p className="text-sm font-bold">{invoice.id}</p><p className="text-xs">{invoice.date}</p></div>
+                        <div className="text-right">
+                          <p>{new Intl.NumberFormat(undefined, { style: 'currency', currency: invoice.currency }).format(invoice.amount)}</p>
+                          <p className="text-xs uppercase">{invoice.status}</p>
+                        </div>
+                      </div>
+                    ))}
+                </div>
+              </>}
             </div>
           )}
 
@@ -717,7 +693,7 @@ export const SuperAdminPanel: React.FC<SuperAdminProps> = ({ onLogout, user }) =
                 </div>
 
                 <div className="pt-6 border-t border-white/10 mt-6">
-                  <h4 className="text-sm font-bold text-white mb-4">Business Rules Engine (PASME Config)</h4>
+                  <h4 className="text-sm font-bold text-white mb-4">Business Rules Engine</h4>
                   <div className="space-y-3">
                     {pasmeRules.map(rule => (
                       <div key={rule.rule_id} className="flex items-center justify-between p-4 bg-white/5 border border-white/10 rounded-2xl">
@@ -816,79 +792,21 @@ export const SuperAdminPanel: React.FC<SuperAdminProps> = ({ onLogout, user }) =
         </div>
 
         {/* Invite Modal */}
-        {isInviteOpen && (
-          <div className="fixed inset-0 z-[100] flex items-center justify-center bg-gray-900/40 backdrop-blur-sm animate-in fade-in">
-            <div className="bg-[var(--color-surface)] rounded-[24px] w-full max-w-md p-8 shadow-2xl animate-in zoom-in-95">
-              <h3 className="text-xl font-bold text-white mb-2">Register New Clinic</h3>
-              <p className="text-sm text-white/60 mb-6">Create a new tenant workspace and invite the owner.</p>
-
-              {inviteMsg && (
-                <div className={`p-3 mb-4 rounded-2xl text-sm font-bold ${inviteMsg.includes('✅') ? 'bg-emerald-50 text-emerald-700' : 'bg-rose-50 text-rose-700'}`}>
-                  {inviteMsg}
-                </div>
-              )}
-
-              <form onSubmit={handleInvite} className="space-y-4">
-                <div>
-                  <label className="block text-xs font-bold text-white/60 uppercase mb-1">Clinic Name</label>
-                  <input required type="text" value={inviteForm.clinic_name} onChange={e => setInviteForm({ ...inviteForm, clinic_name: e.target.value })} className="w-full border border-white/10 rounded-2xl px-4 py-3 text-sm focus:outline-none focus:border-[var(--color-surface-raised)] bg-white/5" placeholder="e.g. City Heart Clinic" />
-                </div>
-                <div>
-                  <label className="block text-xs font-bold text-white/60 uppercase mb-1">Owner Name</label>
-                  <input required type="text" value={inviteForm.full_name} onChange={e => setInviteForm({ ...inviteForm, full_name: e.target.value })} className="w-full border border-white/10 rounded-2xl px-4 py-3 text-sm focus:outline-none focus:border-[var(--color-surface-raised)] bg-white/5" placeholder="Dr. John Doe" />
-                </div>
-                <div>
-                  <label className="block text-xs font-bold text-white/60 uppercase mb-1">Owner Email</label>
-                  <input required type="email" value={inviteForm.email} onChange={e => setInviteForm({ ...inviteForm, email: e.target.value })} className="w-full border border-white/10 rounded-2xl px-4 py-3 text-sm focus:outline-none focus:border-[var(--color-surface-raised)] bg-white/5" placeholder="doctor@clinic.com" />
-                </div>
-                <div>
-                  <label className="block text-xs font-bold text-white/60 uppercase mb-1">Temporary Password</label>
-                  <p className="w-full border border-white/10 rounded-2xl px-4 py-3 text-sm text-white/70 bg-white/5">Owner gets an invitation link and sets their own password.</p>
-                </div>
-                <div>
-                  <label className="block text-xs font-bold text-white/60 uppercase mb-1">Subscription Plan</label>
-                  <select value={inviteForm.plan} onChange={e => setInviteForm({ ...inviteForm, plan: e.target.value })} className="w-full border border-white/10 rounded-2xl px-4 py-3 text-sm focus:outline-none focus:border-[var(--color-surface-raised)] bg-white/5">
-                    <option value="Basic" className="bg-[var(--color-surface)] text-white">Basic Plan</option>
-                    <option value="Pro" className="bg-[var(--color-surface)] text-white">Pro Plan (Most Popular)</option>
-                    <option value="Enterprise" className="bg-[var(--color-surface)] text-white">Enterprise Plan</option>
-                  </select>
-                </div>
-                <div className="flex gap-3 mt-8">
-                  <button type="button" onClick={() => setIsInviteOpen(false)} className="flex-1 px-4 py-3 bg-white/10 text-white rounded-2xl text-sm font-bold hover:bg-white/20">Cancel</button>
-                  <button type="submit" className="flex-1 px-4 py-3 bg-[var(--color-surface-raised)] text-white rounded-2xl text-sm font-bold hover:bg-[var(--color-surface)]">Create Tenant</button>
-                </div>
-              </form>
-            </div>
-          </div>
-        )}
-
-        {editingOrg && (
-          <div className="fixed inset-0 z-[100] flex items-center justify-center bg-gray-900/40 backdrop-blur-sm animate-in fade-in">
-            <div className="bg-[var(--color-surface)] rounded-[24px] w-full max-w-md p-8 shadow-2xl animate-in zoom-in-95">
-              <h3 className="text-xl font-bold text-white mb-2">Edit Organization</h3>
-              <p className="text-sm text-white/60 mb-6">Change the organization's name and time zone. Status is changed from the list.</p>
-              {orgMsg && <div role="alert" className="p-3 mb-4 rounded-2xl text-sm font-bold bg-rose-50 text-rose-700">{orgMsg}</div>}
-              <form onSubmit={saveOrganization} className="space-y-4">
-                <div>
-                  <label className="block text-xs font-bold text-white/60 uppercase mb-1" htmlFor="org-name">Organization Name</label>
-                  <input id="org-name" required minLength={3} maxLength={100} type="text" value={editingOrg.name}
-                    onChange={e => setEditingOrg({ ...editingOrg, name: e.target.value })}
-                    className="w-full border border-white/10 rounded-2xl px-4 py-3 text-sm focus:outline-none bg-white/5" />
-                </div>
-                <div>
-                  <label className="block text-xs font-bold text-white/60 uppercase mb-1" htmlFor="org-tz">Time Zone</label>
-                  <input id="org-tz" required type="text" value={editingOrg.time_zone}
-                    onChange={e => setEditingOrg({ ...editingOrg, time_zone: e.target.value })}
-                    className="w-full border border-white/10 rounded-2xl px-4 py-3 text-sm focus:outline-none bg-white/5" />
-                </div>
-                <div className="flex gap-3 mt-8">
-                  <button type="button" onClick={() => setEditingOrg(null)} className="flex-1 px-4 py-3 bg-white/10 text-white rounded-2xl text-sm font-bold hover:bg-white/20">Cancel</button>
-                  <button type="submit" className="flex-1 px-4 py-3 bg-[var(--color-surface-raised)] text-white rounded-2xl text-sm font-bold hover:bg-[var(--color-surface)]">Save Organization</button>
-                </div>
-              </form>
-            </div>
-          </div>
-        )}
+        {restore && <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4">
+          <form role="dialog" aria-modal="true" aria-label="Restore organization" onSubmit={e => {e.preventDefault(); void changeStatus(restore.id,'restore',restore.reason.trim());}}
+            className="w-full max-w-md rounded-[24px] bg-[var(--color-surface)] p-6 space-y-4 shadow-2xl">
+            <h3 className="text-lg font-bold">Restore {restore.name} to Suspended</h3>
+            <label className="block text-sm">Reason<textarea required value={restore.reason} onChange={e => setRestore({...restore,reason:e.target.value})}
+              className="mt-1 w-full rounded-2xl border border-white/10 bg-white/5 px-3 py-2"/></label>
+            {orgMsg && <p role="alert" className="text-rose-300">{orgMsg}</p>}
+            <div className="flex gap-2"><Button type="submit" disabled={!!changingId || !restore.reason.trim()}>Restore</Button>
+            <Button type="button" variant="secondary" disabled={!!changingId} onClick={() => setRestore(null)}>Cancel</Button></div>
+          </form></div>}
+        {profile && <div className="fixed inset-0 bg-black/60 backdrop-blur-sm flex items-center justify-center z-50 p-4">
+          <div role="dialog" aria-modal="true" aria-label="Organization profile" className="bg-[var(--color-surface)] rounded-[24px] w-full max-w-2xl max-h-[90vh] overflow-y-auto scroll-pt-20 shadow-2xl text-white">
+            <OrganizationProfile key={profile.id || 'new'} id={profile.id} platform onClose={() => setProfile(null)}
+              onSaved={() => setDirectoryVersion(v => v+1)} />
+          </div></div>}
 
       </main>
     </div>

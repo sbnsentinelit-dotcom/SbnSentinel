@@ -305,6 +305,8 @@ class OperationalActionRecord:
     # SESR-008: Journey identity
     journey_id: Optional[str] = None
     intent_hash: Optional[str] = None
+    org_id: Optional[str] = None
+    clinic_id: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -837,6 +839,9 @@ class GovernanceRegistry:
         db = SessionLocal()
         try:
             import json
+            if action.clinic_id:
+                from app.services.clinic_lifecycle import require_active_clinic
+                require_active_clinic(db, action.clinic_id, lock=True)
             db.add(OperationalActionModel(
                 action_id=action.action_id,
                 authorization_reference=action.authorization_reference,
@@ -848,6 +853,7 @@ class GovernanceRegistry:
                 parameters_json=json.dumps(action.parameters),
                 created_at=action.created_at.isoformat(),
                 execute_by=action.execute_by.isoformat() if action.execute_by else None,
+                org_id=action.org_id, clinic_id=action.clinic_id,
                 intent_hash=action.intent_hash
             ))
             db.commit()
@@ -904,6 +910,9 @@ class GovernanceRegistry:
         try:
             db_record = db.query(OperationalActionModel).filter(OperationalActionModel.action_id == action_id).with_for_update().first()
             if db_record:
+                if db_record.clinic_id and new_status == ActionStatus.COMPLETED:
+                    from app.services.clinic_lifecycle import require_active_clinic
+                    require_active_clinic(db, db_record.clinic_id, lock=True)
                 if new_status in (ActionStatus.COMPLETED, ActionStatus.FAILED):
                     if not receipt:
                         raise Exception("Missing execution receipt for terminal state transition.")
@@ -943,6 +952,9 @@ class GovernanceRegistry:
                 can_claim = db_record.status not in ("COMPLETED", "CANCELLED", "EXPIRED", "BLOCKED", "EXECUTING") and db_record.current_result in ("FAILED", "PARTIAL")
 
             if db_record and can_claim:
+                if db_record.clinic_id:
+                    from app.services.clinic_lifecycle import require_active_clinic
+                    require_active_clinic(db, db_record.clinic_id, lock=True)
                 db_record.status = "EXECUTING"
                 db.commit()
                 # Update memory
@@ -1322,6 +1334,11 @@ class GovernanceRegistry:
             elif versions:
                 applicable.append(versions[0])
         return applicable
+
+    def list_rule_versions(self) -> List[RuleVersion]:
+        """Return a snapshot of loaded rule versions for administrative inspection."""
+        self._ensure_rules_loaded()
+        return list(self._rules)
 
     def get_applicable_rules_for_policy(
             self,

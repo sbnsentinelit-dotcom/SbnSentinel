@@ -1,11 +1,15 @@
-from fastapi import APIRouter, HTTPException, Depends
+from app.core.authorization_errors import AuthorizationRefusal
+from app.api.permissions import PermissionRouter
+from fastapi import HTTPException, Depends
 from pydantic import BaseModel
 from typing import Dict, Any
 from app.services.operational_execution_engine import operational_execution_engine
-from app.api.deps import RoleChecker
-from app.models.user import UserRole
+from app.api.deps import get_current_user
+from app.db.database import get_db
+from sqlalchemy.orm import Session
+from app.api.case_scope import action_for, target_clinic
 
-router = APIRouter()
+router = PermissionRouter()
 
 
 class CreateActionRequest(BaseModel):
@@ -22,11 +26,7 @@ class ExecuteActionRequest(BaseModel):
 @router.post("/")
 async def create_operational_action(
     request: CreateActionRequest,
-    current_user: Any = Depends(RoleChecker(
-        # DEMO: Organization Administrator added for the demo; review role permissions after the demo.
-        [UserRole.SYSTEM_ADMINISTRATOR.value, UserRole.ORGANIZATION_ADMINISTRATOR.value,
-         UserRole.CLINIC_MANAGER.value, UserRole.FRONT_DESK.value]
-    ))
+    current_user: Any = Depends(get_current_user)
 ):
     """
     SESR-006: Create a Governed Operational Action based on a Human Decision.
@@ -52,6 +52,8 @@ async def create_operational_action(
         if not rec_row:
             raise HTTPException(status_code=400, detail="Recommendation not found.")
 
+        clinic = target_clinic(db, current_user, rec_row.intended_target_reference)
+        selected_clinic = clinic.id
         mapping_row = db.query(GovernedRecommendationMappingModel).filter(
             GovernedRecommendationMappingModel.mapping_id == rec_row.mapping_id,
             GovernedRecommendationMappingModel.version == rec_row.mapping_version
@@ -62,10 +64,10 @@ async def create_operational_action(
             allowed_types = json.loads(mapping_row.allowed_action_types_json)
 
         if request.action_type not in allowed_types:
-            raise HTTPException(status_code=403, detail="Action type not permitted by governance mapping.")
+            raise AuthorizationRefusal(status_code=403, detail="Action type not permitted by governance mapping.")
 
         if rec_row.intended_target_reference and request.target_reference != rec_row.intended_target_reference:
-            raise HTTPException(status_code=403, detail="Target reference does not match intended target.")
+            raise AuthorizationRefusal(status_code=403, detail="Target reference does not match intended target.")
 
         # D6 Correction: Canonical material intent & concurrency protection
         canonical_req = json.dumps(request.parameters, sort_keys=True) if request.parameters else "{}"
@@ -84,6 +86,7 @@ async def create_operational_action(
         )
 
         if existing:
+            action_for(db, current_user, existing.action_id)
             if existing.intent_hash != intent_hash:
                 raise HTTPException(status_code=409, detail="CONFLICT: Action exists with different material intent parameters.")
 
@@ -115,7 +118,7 @@ async def create_operational_action(
             initiator_scope={
                 "user_id": current_user.id,
                 "org_id": getattr(current_user, "org_id", None),
-                "clinic_id": getattr(current_user, "clinic_id", None)
+                "clinic_id": selected_clinic
             } if hasattr(current_user, "id") else None,
             intent_hash=intent_hash  # D6: pass intent_hash to engine
         )
@@ -129,6 +132,7 @@ async def create_operational_action(
                 .first()
             )
             if existing:
+                action_for(db, current_user, existing.action_id)
                 try:
                     params = json.loads(existing.parameters_json) if getattr(existing, "parameters_json", None) else {}
                 except Exception:
@@ -166,15 +170,15 @@ async def create_operational_action(
 @router.post("/execute")
 async def execute_operational_action(
     request: ExecuteActionRequest,
-    current_user: Any = Depends(
-        # DEMO: Organization Administrator added for the demo; review role permissions after the demo.
-        RoleChecker([UserRole.SYSTEM_ADMINISTRATOR.value, UserRole.ORGANIZATION_ADMINISTRATOR.value,
-                     UserRole.CLINIC_MANAGER.value])
-    )
+    current_user: Any = Depends(get_current_user),
+    db: Session = Depends(get_db),
 ):
     """
     SESR-006: Validate execution eligibility and attempt action.
     """
+    from app.services.clinic_lifecycle import require_active_clinic
+    action = action_for(db, current_user, request.action_id)
+    require_active_clinic(db, action.clinic_id)
     result = operational_execution_engine.execute_action(action_id=request.action_id)
 
     if result["status"] == "ERROR":

@@ -1,4 +1,5 @@
-from fastapi import APIRouter, Depends
+from app.api.permissions import PermissionRouter
+from fastapi import Depends
 from sqlalchemy.orm import Session
 from typing import Dict, Any
 from datetime import datetime
@@ -8,7 +9,7 @@ from app.api.deps import get_current_user
 from app.models.user import User
 from app.models.connector import ConnectorModel
 
-router = APIRouter()
+router = PermissionRouter()
 
 
 @router.get("/runtime", summary="D7 Authoritative Runtime Status")
