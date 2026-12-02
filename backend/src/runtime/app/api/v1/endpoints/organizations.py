@@ -120,7 +120,12 @@ def get_organization(org_id: str, db: Session = Depends(get_db), current_user: U
 
 @router.patch("/{org_id}")
 def update_organization(org_id: str, payload: OrganizationUpdate, db: Session = Depends(get_db),
-                        actor: User = Depends(platform_only)):
+                        actor: User = Depends(get_current_user)):
+    """Edits the organization's profile fields (name, time zone). The Platform Administrator may edit any
+    organization; an Organization Administrator only its own (grant matrix Q7). Status, suspension and
+    activation stay with the Platform Administrator on their own routes."""
+    if not is_platform(actor) and org_id != actor.org_id:
+        raise AuthorizationRefusal(404, "Not found")
     org = _org(db, org_id)
     before = {"name": org.name, "time_zone": org.time_zone}
     data = payload.model_dump(exclude_unset=True)

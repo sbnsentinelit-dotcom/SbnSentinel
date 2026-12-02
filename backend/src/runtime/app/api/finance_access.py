@@ -5,7 +5,7 @@ from fastapi import Depends, HTTPException, Request
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_user
-from app.core.access import is_platform, record, role_of, visible_clinic_ids
+from app.core.access import CLINIC_BOUND, is_platform, record, role_of, visible_clinic_ids
 from app.db.database import get_db
 from app.models.clinic import ClinicModel
 from app.models.organization import OrganizationModel
@@ -14,6 +14,8 @@ from app.models.user import User, UserRole
 PLATFORM = UserRole.SYSTEM_ADMINISTRATOR.value
 ORG = UserRole.ORGANIZATION_ADMINISTRATOR.value
 CLINIC = UserRole.CLINIC_ADMINISTRATOR.value
+PRACTICE = UserRole.PRACTICE_MANAGER.value
+AUDITOR = UserRole.READ_ONLY_AUDITOR.value
 
 
 def refuse(request, db, actor, status=403, target_type=None, target_id=None):
@@ -36,12 +38,15 @@ def valid_assignment(db, actor):
         return True
     if not actor.org_id or not db.get(OrganizationModel, actor.org_id):
         return False
-    return role_of(actor) != CLINIC or bool(db.query(ClinicModel.id).filter_by(
+    # A clinic-bound role (Clinic Administrator, Practice Manager) must hold a clinic of its organization.
+    return role_of(actor) not in CLINIC_BOUND or bool(db.query(ClinicModel.id).filter_by(
         id=actor.clinic_id, org_id=actor.org_id).first())
 
 
-REPORT_READ = (PLATFORM, ORG, CLINIC)
-REPORT_WRITE = (ORG, CLINIC)
+# Owner-approved MS-002 grant matrix (2026-12-02): Practice Manager own clinic, Read-Only Auditor own
+# organization (read only). These must stay equal to the permission catalog's financial report grants.
+REPORT_READ = (PLATFORM, ORG, CLINIC, PRACTICE, AUDITOR)
+REPORT_WRITE = (ORG, CLINIC, PRACTICE)
 BILLING_READ = (PLATFORM, ORG)
 BILLING_WRITE = (ORG,)
 

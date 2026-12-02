@@ -27,10 +27,13 @@ def test_matrix_and_denial_visibility(two_orgs, platform):  # noqa: F811
     uid, staff = member(a["org"], clinic, UserRole.STAFF_USER.value)
     _, clinic_admin = member(a["org"], clinic, UserRole.CLINIC_MANAGER.value)
     _, auditor = member(a["org"], None, UserRole.READ_ONLY_AUDITOR.value)
+    _, ops = member(a["org"], clinic, UserRole.OPERATIONS_MANAGER.value)
     create, execute = "actions.create_operational_action", "actions.execute_operational_action"
-    assert {create, execute} & grants(a["h"]) == {create}
-    assert {create, execute} & grants(clinic_admin) == {execute}
+    # Owner-approved grant matrix (2026-12-02): OA, CA and OM create and execute operational actions.
+    for headers in (a["h"], clinic_admin, ops):
+        assert {create, execute} <= grants(headers)
     assert not {create, execute} & grants(platform)
+    assert not {create, execute} & (grants(staff) | grants(auditor))
     assert "encounters.delete_encounter" not in set.union(grants(platform), grants(a["h"]), grants(clinic_admin))
     assert "patient_flow.post_room" not in grants(staff)
     assert "patient_flow.post_visit_status" in grants(staff)
@@ -99,6 +102,9 @@ def test_execution_checks_saved_clinic_before_executor(two_orgs, monkeypatch):  
     target, sibling = a["clinics"]
     _, local = member(a["org"], target, UserRole.CLINIC_MANAGER.value)
     _, other = member(a["org"], sibling, UserRole.CLINIC_MANAGER.value)
+    _, local_ops = member(a["org"], target, UserRole.OPERATIONS_MANAGER.value)
+    _, other_ops = member(a["org"], sibling, UserRole.OPERATIONS_MANAGER.value)
+    _, staff = member(a["org"], target, UserRole.STAFF_USER.value)
     action_id = "ACT-" + _tag()
     with SessionLocal() as db:
         db.add(OperationalActionModel(action_id=action_id, org_id=a["org"], clinic_id=target,
@@ -112,11 +118,14 @@ def test_execution_checks_saved_clinic_before_executor(two_orgs, monkeypatch):  
 
     monkeypatch.setattr(operational_execution_engine, "execute_action", synthetic_executor)
     route, payload = API + "/actions/execute", {"action_id": action_id}
-    assert client.post(route, json=payload, headers=a["h"]).status_code == 403
+    # The saved clinic is checked before the executor runs: another clinic's admin or manager never reaches it.
+    assert client.post(route, json=payload, headers=staff).status_code == 403
     assert client.post(route, json=payload, headers=other).status_code == 404
+    assert client.post(route, json=payload, headers=other_ops).status_code == 404
     assert executed == []
-    assert client.post(route, json=payload, headers=local).status_code == 200
-    assert executed == [action_id]
+    for headers in (local, local_ops, a["h"]):   # grant matrix: OA, CA and OM execute
+        assert client.post(route, json=payload, headers=headers).status_code == 200
+    assert executed == [action_id] * 3
 
 
 def test_database_grant_revocation_and_missing_org_audit(two_orgs):  # noqa: F811
@@ -339,3 +348,41 @@ def test_clinic_inbox_tracks_only_seen_incoming_messages_after_rollout(two_orgs)
     assert mark([999999991], sender).status_code == 404
     with SessionLocal() as db:
         assert db.query(AuditLogModel).filter_by(org_id=a["org"], action="PERMISSION_DENIED").count() == before
+
+
+def test_approved_grant_matrix_signals_and_organization_profile(two_orgs, platform):  # noqa: F811
+    """Owner-approved MS-002 grant matrix (2026-12-02): Q3 the Operations Manager reads and acknowledges
+    (never dismisses) its own clinic's signals; the Read-Only Auditor reads signals and changes nothing;
+    Q7 an Organization Administrator edits its own organization's profile fields only."""
+    from datetime import datetime
+    from app.models.signal import SignalModel
+    a, b = two_orgs["A"], two_orgs["B"]
+    own, sibling = a["clinics"]
+    _, ops = member(a["org"], own, UserRole.OPERATIONS_MANAGER.value)
+    _, auditor = member(a["org"], None, UserRole.READ_ONLY_AUDITOR.value)
+    ids = {}
+    with SessionLocal() as db:
+        for clinic in (own, sibling):
+            ids[clinic] = "SIG-MATRIX-" + _tag()
+            db.add(SignalModel(id=ids[clinic], org_id=a["org"], clinic_id=clinic, source="Test", type="Claim",
+                               message="Matrix fixture", timestamp=datetime.utcnow(), risk_level="High"))
+        db.commit()
+    ops_grants = grants(ops)
+    assert {"signals.get_historical_signals", "signals.get_signal_summary", "signals.acknowledge_signal",
+            "severity.get_checks"} <= ops_grants
+    assert "signals.dismiss_signal" not in ops_grants
+    listed = client.get(API + "/signals", headers=ops)
+    assert listed.status_code == 200 and ids[sibling] not in listed.text   # own clinic only
+    assert client.get(API + "/signals/summary", headers=ops).status_code == 200
+    assert client.post(f"{API}/signals/{ids[own]}/acknowledge", headers=ops).status_code == 200
+    assert client.post(f"{API}/signals/{ids[sibling]}/acknowledge", headers=ops).status_code == 404
+    assert client.post(f"{API}/signals/{ids[own]}/dismiss", headers=ops).status_code == 403
+    assert client.get(API + "/signals", headers=auditor).status_code == 200
+    assert client.post(f"{API}/signals/{ids[own]}/acknowledge", headers=auditor).status_code == 403
+    route = API + "/organizations/"
+    renamed = client.patch(route + a["org"], headers=a["h"], json={"name": "Matrix Org " + _tag(), "time_zone": "Asia/Dubai"})
+    assert renamed.status_code == 200, renamed.text
+    assert renamed.json()["time_zone"] == "Asia/Dubai"
+    assert client.patch(route + b["org"], headers=a["h"], json={"name": "Not mine " + _tag()}).status_code == 404
+    assert client.post(route + a["org"] + "/suspend", headers=a["h"], json={"reason": "fixture"}).status_code == 403
+    assert client.patch(route + a["org"], headers=auditor, json={"name": "Auditor " + _tag()}).status_code == 403

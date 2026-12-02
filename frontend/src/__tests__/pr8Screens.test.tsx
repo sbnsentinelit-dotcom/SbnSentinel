@@ -242,12 +242,11 @@ describe('PR #8 screens', () => {
     expect(screen.getByText('Pending Clinic Registrations')).toBeTruthy();
   });
 
-  test('Export Audit Log stays in place, disabled, marked Not in V1', async () => {
+  test('Audit Logs offers no export (not in V1; owner removed the control, MS-002 Q11)', async () => {
     install(() => json([]));
     render(<AuditLogsView />);
-    const button = await screen.findByRole('button', { name: /Export Audit Log \(Not in V1\)/ });
-    expect((button as HTMLButtonElement).disabled).toBe(true);
-    fireEvent.click(button);
+    expect(await screen.findByText('System Audit Logs')).toBeTruthy();
+    expect(screen.queryByRole('button', { name: /Export Audit Log/ })).toBeNull();
     expect(calls.some(c => /export/i.test(c.url))).toBe(false);
   });
 

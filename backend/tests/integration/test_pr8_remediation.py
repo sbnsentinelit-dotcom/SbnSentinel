@@ -216,11 +216,17 @@ def test_a1_every_encounter_view_uses_one_scope(two_orgs, platform):
         email = f"pr8role-{_tag()}@sentinel-test.com"
         _db_user(email, role.value, org_id=a["org"], clinic_id=a["clinics"][0])
         headers = _h(email)
-        if role == UserRole.CLINIC_ADMINISTRATOR:
+        if role in (UserRole.CLINIC_ADMINISTRATOR, UserRole.PRACTICE_MANAGER):
+            # MS-002 grant matrix (2026-12-02): the Practice Manager reads and exports its own clinic's revenue.
             assert _totals(headers) == {"list": 2, "revenue_claims": 2, "revenue_charges": 150.0, "export": 2, "summary": 2}
+        elif role == UserRole.READ_ONLY_AUDITOR:
+            # Organization-wide read, no export.
+            assert client.get(f"{API}/encounters/revenue-overview", headers=headers).json()["total_claims"] == 3
+            assert client.get(f"{API}/encounters/export", headers=headers).status_code == 403
         else:
             for path in ("encounters/revenue-overview", "encounters/export"):
                 assert client.get(f"{API}/{path}", headers=headers).status_code == 403
+        if role != UserRole.CLINIC_ADMINISTRATOR:
             expected = 3 if role == UserRole.READ_ONLY_AUDITOR else 2
             assert client.get(f"{API}/encounters/summary-stats", headers=headers).json()["total_encounters"] == expected
             rows = client.get(f"{API}/encounters", headers=headers, params={"page": 1})

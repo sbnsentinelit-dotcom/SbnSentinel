@@ -3,7 +3,9 @@ from typing import Optional
 from datetime import datetime, timedelta, timezone
 from app.api.permissions import PermissionRouter
 from app.models.user import UserRole
-from app.api.deps import RoleChecker
+from app.api.deps import get_current_user
+from app.core.access import CLINIC_BOUND, role_of
+from app.models.user import canonical_role
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect, Depends
 from sqlalchemy.orm import Session
 import asyncio
@@ -32,7 +34,7 @@ def _scoped_signal_query(db: Session, actor):
     if not org_id or org_id == "UNASSIGNED":
         raise AuthorizationRefusal(status_code=403, detail="Missing required organization scope")
     q = q.filter(SignalModel.org_id == org_id)
-    if actor.role == UserRole.CLINIC_MANAGER.value:
+    if role_of(actor) in CLINIC_BOUND:   # Clinic Administrator, Operations Manager, ...: own clinic only
         clinic_id = getattr(actor, "clinic_id", None)
         if not clinic_id:
             raise AuthorizationRefusal(status_code=403, detail="Missing required clinic scope")
@@ -270,11 +272,7 @@ def get_signal_summary(
     date_range: Optional[str] = None,
     cutoff: Optional[str] = None,
     db: Session = Depends(get_db),
-    current_user=Depends(RoleChecker([
-        UserRole.CLINIC_MANAGER.value,
-        UserRole.ORGANIZATION_ADMINISTRATOR.value,
-        UserRole.SYSTEM_ADMINISTRATOR.value
-    ]))
+    current_user=Depends(get_current_user)   # role grant: MS-002 permission catalog
 ):
     """Authoritative dashboard card counts with provider and reporting cutoff filtering."""
     from app.core.config import settings
@@ -343,11 +341,7 @@ def get_historical_signals(
     date_range: Optional[str] = None,
     cutoff: Optional[str] = None,
     db: Session = Depends(get_db),
-    current_user=Depends(RoleChecker([
-        UserRole.CLINIC_MANAGER.value,
-        UserRole.ORGANIZATION_ADMINISTRATOR.value,
-        UserRole.SYSTEM_ADMINISTRATOR.value
-    ]))
+    current_user=Depends(get_current_user)   # role grant: MS-002 permission catalog
 ):
     """The newest signals plus every open signal that carries a recommendation, scoped by provider/cutoff."""
     from app.core.config import settings
@@ -495,9 +489,7 @@ def get_historical_signals(
 
 @router.get("/daily-stats")
 def get_daily_signal_stats(days: int = 7, db: Session = Depends(get_db),
-                           current_user=Depends(RoleChecker([UserRole.CLINIC_MANAGER.value,
-                                                             UserRole.ORGANIZATION_ADMINISTRATOR.value,
-                                                             UserRole.SYSTEM_ADMINISTRATOR.value]))):
+                           current_user=Depends(get_current_user)):   # role grant: permission catalog
     """Per-day counts for the dashboard cards over the last `days` days (UTC, today last):
     signals received, EHR/patient signals, critical or high signals, and human decisions recorded."""
     from datetime import datetime, timedelta, timezone
@@ -533,8 +525,8 @@ def get_daily_signal_stats(days: int = 7, db: Session = Depends(get_db),
     return {"days": [{"date": k, **v} for k, v in buckets.items()]}
 
 
-_REVIEW_ROLES = [UserRole.CLINIC_MANAGER.value, UserRole.ORGANIZATION_ADMINISTRATOR.value,
-                 UserRole.SYSTEM_ADMINISTRATOR.value]
+# Who may acknowledge, dismiss or retrieve evidence is decided by the MS-002 permission catalog
+# (the router attaches the grant check); these handlers only apply the record scope.
 
 
 def _record_review_state(db: Session, actor, signal_id: str, status: str, label: str):
@@ -561,19 +553,19 @@ def _record_review_state(db: Session, actor, signal_id: str, status: str, label:
 
 @router.post("/{signal_id}/acknowledge")
 def acknowledge_signal(signal_id: str, db: Session = Depends(get_db),
-                       current_user=Depends(RoleChecker(_REVIEW_ROLES))):
+                       current_user=Depends(get_current_user)):
     return _record_review_state(db, current_user, signal_id, "acknowledged", "Acknowledged")
 
 
 @router.post("/{signal_id}/dismiss")
 def dismiss_signal(signal_id: str, db: Session = Depends(get_db),
-                   current_user=Depends(RoleChecker(_REVIEW_ROLES))):
+                   current_user=Depends(get_current_user)):
     return _record_review_state(db, current_user, signal_id, "dismissed", "Dismissed")
 
 
 @router.post("/{signal_id}/evidence-retrieval")
 def retrieve_signal_evidence(signal_id: str, db: Session = Depends(get_db),
-                             current_user=Depends(RoleChecker(_REVIEW_ROLES))):
+                             current_user=Depends(get_current_user)):
     """Collects the evidence the payer needs for this signal's denied claim from the connected
     systems (EHR first, then the other sources) and stores the result on the signal. Anything that
     cannot be found raises a bell notification."""
@@ -605,8 +597,6 @@ async def shutdown_event():
 ws_router = APIRouter()
 
 STREAM_RECHECK_SECONDS = 15   # an open stream re-checks its session at least this often
-_STREAM_ROLES = {UserRole.CLINIC_MANAGER.value, UserRole.ORGANIZATION_ADMINISTRATOR.value,
-                 UserRole.SYSTEM_ADMINISTRATOR.value}
 
 
 def _stream_visible_to(actor, message: str) -> bool:
@@ -623,7 +613,7 @@ def _stream_visible_to(actor, message: str) -> bool:
         return False
     if not actor["org_id"] or metadata.get("org_id") != actor["org_id"]:
         return False
-    if actor["role"] == UserRole.CLINIC_MANAGER.value:
+    if canonical_role(actor["role"]) in CLINIC_BOUND:
         return bool(actor["clinic_id"]) and metadata.get("clinic_id") == actor["clinic_id"]
     return True
 

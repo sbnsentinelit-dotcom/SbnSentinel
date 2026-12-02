@@ -4,11 +4,10 @@ from fastapi import HTTPException, Depends
 from pydantic import BaseModel
 from typing import Dict, Any
 from app.services.operational_execution_engine import operational_execution_engine
-from app.api.deps import RoleChecker
+from app.api.deps import get_current_user
 from app.db.database import get_db
 from sqlalchemy.orm import Session
 from app.api.case_scope import action_for, target_clinic
-from app.models.user import UserRole
 
 router = PermissionRouter()
 
@@ -27,7 +26,7 @@ class ExecuteActionRequest(BaseModel):
 @router.post("/")
 async def create_operational_action(
     request: CreateActionRequest,
-    current_user: Any = Depends(RoleChecker([UserRole.ORGANIZATION_ADMINISTRATOR.value]))
+    current_user: Any = Depends(get_current_user)   # grant: OA, CA, OM (MS-002 catalog); target clinic below
 ):
     """
     SESR-006: Create a Governed Operational Action based on a Human Decision.
@@ -171,7 +170,7 @@ async def create_operational_action(
 @router.post("/execute")
 async def execute_operational_action(
     request: ExecuteActionRequest,
-    current_user: Any = Depends(RoleChecker([UserRole.CLINIC_ADMINISTRATOR.value])),
+    current_user: Any = Depends(get_current_user),   # grant: OA, CA, OM (MS-002 catalog); action_for scopes it
     db: Session = Depends(get_db),
 ):
     """

@@ -10,7 +10,7 @@ from app.api.permissions import PermissionRouter
 from fastapi import HTTPException, Depends
 from sqlalchemy.orm import Session
 from typing import Any, Optional
-from app.api.deps import RoleChecker
+from app.api.deps import get_current_user
 from app.db.database import get_db
 from app.models.signal import SignalModel
 from app.models.user import UserRole
@@ -29,13 +29,7 @@ from app.models.decision_context_models import (
 
 router = PermissionRouter()
 
-# Roles permitted to read the Decision Basis
-_ALLOWED_ROLES = [
-    UserRole.READ_ONLY_AUDITOR.value,
-    UserRole.CLINIC_MANAGER.value,
-    UserRole.ORGANIZATION_ADMINISTRATOR.value,
-    UserRole.SYSTEM_ADMINISTRATOR.value,
-]
+# Who may read the Decision Basis comes from the MS-002 permission catalog (decision_basis.get_decision_basis).
 
 
 def _build_object_ref(signal: SignalModel) -> dict:
@@ -207,7 +201,7 @@ def get_decision_basis(
     signal_id: str,
     rule_evaluation_id: Optional[str] = None,
     db: Session = Depends(get_db),
-    current_user: Any = Depends(RoleChecker(_ALLOWED_ROLES)),
+    current_user: Any = Depends(get_current_user),   # read grant from the MS-002 permission catalog
 ):
     """
     D4 — Read-only Decision Basis projection for a governed Signal.

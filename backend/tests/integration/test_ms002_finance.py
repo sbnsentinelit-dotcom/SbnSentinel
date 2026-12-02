@@ -38,12 +38,30 @@ def test_report_reads_snapshots_and_exports(two_orgs, platform):  # noqa: F811
     assert client.get(url, headers=b["h"]).status_code == 404
     assert client.get(url, headers=platform, params={"org_id": a["org"]}).status_code == 403
     assert _audit("PERMISSION_DENIED", org_id=b["org"], target_id=snap)
-    for role in ("Staff User", "Operations Manager", "Practice Manager", "Read-Only Auditor", "Unassigned", "unknown"):
+    for role in ("Staff User", "Operations Manager", "Unassigned", "unknown"):
         email = f"finance-{_tag()}@sentinel-test.com"
         _db_user(email, role, org_id=a["org"], clinic_id=a["clinics"][0])
         headers = _h(email)
         assert client.get(base + "/summary", headers=headers).status_code == 403
         assert client.get(url, headers=headers).status_code == 403
+    # Owner-approved grant matrix (2026-12-02): Practice Manager reads, snapshots and exports its own
+    # clinic's reports; the Read-Only Auditor reads its organization's reports and changes nothing.
+    email = f"finance-{_tag()}@sentinel-test.com"
+    _db_user(email, "Practice Manager", org_id=a["org"], clinic_id=a["clinics"][0])
+    practice = _h(email)
+    assert client.get(base + "/summary", headers=practice).status_code == 200
+    assert client.get(base + "/summary", headers=practice, params={"clinic_id": a["clinics"][1]}).status_code == 404
+    assert client.get(base + "/summary", headers=practice, params={"clinic_id": b["clinics"][0]}).status_code == 404
+    assert client.get(url, headers=practice).status_code == 200
+    assert client.post(base + "/snapshot", headers=practice, params=target).status_code == 200
+    email = f"finance-{_tag()}@sentinel-test.com"
+    _db_user(email, "Read-Only Auditor", org_id=a["org"])
+    auditor = _h(email)
+    for clinic_id in a["clinics"]:
+        assert client.get(base + "/summary", headers=auditor, params={"clinic_id": clinic_id}).status_code == 200
+    assert client.get(base + "/summary", headers=auditor, params={"clinic_id": b["clinics"][0]}).status_code == 404
+    assert client.get(url, headers=auditor).status_code == 403
+    assert client.post(base + "/snapshot", headers=auditor, params=target).status_code == 403
 
 
 def test_empty_billing_and_isolated_reads_writes(two_orgs, platform):  # noqa: F811

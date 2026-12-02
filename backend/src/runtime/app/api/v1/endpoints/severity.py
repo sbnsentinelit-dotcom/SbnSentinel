@@ -16,7 +16,7 @@ from fastapi import Depends, HTTPException
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
-from app.api.deps import RoleChecker
+from app.api.deps import get_current_user
 from app.db.database import get_db
 from app.models.review_roster import ReviewRosterModel
 from app.models.user import User, UserRole
@@ -24,10 +24,7 @@ from app.services import severity_checks as checks
 
 router = PermissionRouter()
 
-_READ_ROLES = [UserRole.SYSTEM_ADMINISTRATOR.value, UserRole.ORGANIZATION_ADMINISTRATOR.value,
-               UserRole.CLINIC_MANAGER.value, UserRole.READ_ONLY_AUDITOR.value]
-_WRITE_ROLES = [UserRole.SYSTEM_ADMINISTRATOR.value, UserRole.ORGANIZATION_ADMINISTRATOR.value,
-                UserRole.CLINIC_MANAGER.value]
+# Read and assign grants come from the MS-002 permission catalog (severity.get_checks, severity.assign_reviewer).
 
 
 def _selected_id(db, user, clinic_id):
@@ -69,7 +66,7 @@ def _roster(db: Session, user: User, clinic_id=None):
 
 @router.get("/checks")
 def get_checks(preview_backup: bool = False, clinic_id: Optional[str] = None, db: Session = Depends(get_db),
-               current_user: User = Depends(RoleChecker(_READ_ROLES))):
+               current_user: User = Depends(get_current_user)):
     chosen = _selected_id(db, current_user, clinic_id)
     claims, roster = _open_claims(db, current_user, chosen), _roster(db, current_user, chosen)
     if current_user.role == UserRole.READ_ONLY_AUDITOR.value:
@@ -83,7 +80,7 @@ class AssignIn(BaseModel):
 
 @router.post("/roster/{entry_id}")
 def assign_reviewer(entry_id: int, body: AssignIn, clinic_id: Optional[str] = None, db: Session = Depends(get_db),
-                    current_user: User = Depends(RoleChecker(_WRITE_ROLES))):
+                    current_user: User = Depends(get_current_user)):
     """Assigns (or releases) a qualified reviewer from the clinic roster; the live result is recalculated."""
     chosen = _selected_id(db, current_user, clinic_id)
     entry = next((e for e in _roster(db, current_user, chosen) if e.id == entry_id), None)
