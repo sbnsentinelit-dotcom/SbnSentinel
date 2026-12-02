@@ -1,3 +1,5 @@
+import { ClinicDirectory } from './ClinicDirectory';
+import { OrganizationProfile } from './OrganizationProfile';
 import { fetchWithAuth } from '@/utils/fetchWithAuth';
 import React, { useState, useEffect, useRef } from 'react';
 import { 
@@ -18,12 +20,14 @@ interface SettingsViewProps {
   canCreateClinic?: boolean;
   canChangeClinicStatus?: boolean;
   actorId?: string;
+  organizationId?: string;
   canPerform?: (operation: string) => boolean;
   canOpenTab?: (tab: string) => boolean;
   onTabChange?: (tabKey: string) => void;
 }
 
-export const SettingsView: React.FC<SettingsViewProps> = ({ actorId, canPerform, canCreateClinic, canChangeClinicStatus, canOpenTab, onSaveSettings, activeMenuProp = 'general', onTabChange, billingView = false, billingManage = false, financeOrg = '', onBillingPlan }) => {
+export const SettingsView: React.FC<SettingsViewProps> = ({ actorId, organizationId, canPerform, canCreateClinic, canChangeClinicStatus, canOpenTab, onSaveSettings, activeMenuProp = 'general', onTabChange, billingView = false, billingManage = false, financeOrg = '', onBillingPlan }) => {
+  const hasOrgProfile = !!organizationId && !!canPerform?.('organizations.update_organization');
   const [localActiveMenu, setLocalActiveMenu] = useState(activeMenuProp);
   const [toast, setToast] = useState<{ message: string; type: 'success' | 'error' } | null>(null);
   const [mounted, setMounted] = useState(false);
@@ -86,11 +90,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ actorId, canPerform,
 
   // Clinics States
   const [clinicsList, setClinicsList] = useState<any[]>([]);
-  const [editingClinicId, setEditingClinicId] = useState<string | null>(null);
-  const [showAddClinicModal, setShowAddClinicModal] = useState(false);
-  const [newClinicName, setNewClinicName] = useState('');
-  const [newClinicAddress, setNewClinicAddress] = useState('');
-  const [newClinicPhone, setNewClinicPhone] = useState('');
+
 
   // Notifications States
   const [notifySms, setNotifySms] = useState(true);
@@ -281,7 +281,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ actorId, canPerform,
     if (localActiveMenu === 'security') fetchAudits();
     if (localActiveMenu === 'team') fetchTeam();
     if (localActiveMenu === 'integrations') fetchClinics();
-    if (localActiveMenu === 'clinics' || localActiveMenu === 'settings-clinics') fetchClinics();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [localActiveMenu]);
 
@@ -349,9 +348,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ actorId, canPerform,
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          practice_name: practiceName,
-          practice_phone: practicePhone,
-          timezone: timezone,
+          ...(!hasOrgProfile ? { practice_name: practiceName, practice_phone: practicePhone, timezone } : {}),
           open_time: openTime,
           close_time: closeTime,
           language: language,
@@ -403,66 +400,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ actorId, canPerform,
       }
     } catch (err: any) {
       showToast(err?.message || 'Failed to send invite', 'error');
-    }
-  };
-
-  const openEditClinic = (clinic: any) => {
-    setEditingClinicId(clinic.id);
-    setNewClinicName(clinic.name || '');
-    setNewClinicAddress(clinic.address || '');
-    setNewClinicPhone(clinic.phone || '');
-    setShowAddClinicModal(true);
-  };
-
-  const closeClinicModal = () => {
-    setShowAddClinicModal(false);
-    setEditingClinicId(null);
-    setNewClinicName('');
-    setNewClinicAddress('');
-    setNewClinicPhone('');
-  };
-
-  const handleClinicStatus = async (clinic: any) => {
-    const next = clinic.status === 'Active' ? 'Inactive' : 'Active';
-    try {
-      const res = await fetchWithAuth(`${process.env.NEXT_PUBLIC_BACKEND_URL}/api/v1/clinics/${clinic.id}/status`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ status: next })
-      });
-      const data = await res.json();
-      setClinicsList(prev => prev.map(c => c.id === data.id ? data : c));
-      setToast({ message: `${data.name} is now ${data.status}`, type: 'success' });
-    } catch (err: any) {
-      setToast({ message: err?.message || 'Clinic status was not changed', type: 'error' });
-    }
-  };
-
-  const handleAddClinic = async () => {
-    if (!newClinicName) {
-      setToast({ message: 'Clinic name is required', type: 'error' });
-      return;
-    }
-    try {
-      const res = await fetchWithAuth(`${process.env.NEXT_PUBLIC_BACKEND_URL}/api/v1/clinics${editingClinicId ? `/${editingClinicId}` : ''}`, {
-        method: editingClinicId ? 'PATCH' : 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          name: newClinicName,
-          address: newClinicAddress,
-          phone: newClinicPhone
-        })
-      });
-      const data = await res.json();
-      setClinicsList(editingClinicId ? clinicsList.map(c => c.id === data.id ? data : c) : [...clinicsList, data]);
-      setToast({ message: editingClinicId ? 'Clinic updated successfully' : 'Clinic created successfully', type: 'success' });
-      setShowAddClinicModal(false);
-      setEditingClinicId(null);
-      setNewClinicName('');
-      setNewClinicAddress('');
-      setNewClinicPhone('');
-    } catch (err: any) {
-      setToast({ message: err.message, type: 'error' });
     }
   };
 
@@ -585,82 +522,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ actorId, canPerform,
     }
   };
 
-  const renderContent = () => {
-    switch (localActiveMenu) {
-      case 'clinics':
-      case 'settings-clinics':
-        return (
-          <div className="space-y-6 animate-in fade-in duration-300">
-            <div className="flex justify-between items-center bg-white/5 border border-white/10 p-6 rounded-[24px]">
-              <div>
-                <h3 className="text-xl font-bold text-white mb-1">Clinics & Facilities</h3>
-                <p className="text-sm text-white/50">Manage your organization's physical clinic locations.</p>
-              </div>
-              {canCreateClinic && <button
-                onClick={() => setShowAddClinicModal(true)}
-                className="bg-[#2563EB] hover:bg-[#1D4ED8] text-white px-5 py-2.5 rounded-[12px] text-sm font-bold transition-colors flex items-center gap-2"
-              >
-                <Plus className="w-4 h-4" /> Add Clinic
-              </button>}
-            </div>
-
-            <div className="bg-white/5 border border-white/10 rounded-[24px] overflow-x-auto">
-              <table className="w-full text-left border-collapse">
-                <thead>
-                  <tr className="border-b border-white/10 bg-white/[0.02]">
-                    <th className="py-4 px-6 text-[10px] font-extrabold text-white/60 uppercase tracking-wider">Clinic Name</th>
-                    <th className="py-4 px-6 text-[10px] font-extrabold text-white/60 uppercase tracking-wider">Address</th>
-                    <th className="py-4 px-6 text-[10px] font-extrabold text-white/60 uppercase tracking-wider">Phone</th>
-                    <th className="py-4 px-6 text-[10px] font-extrabold text-white/60 uppercase tracking-wider">Status</th>
-                    <th className="py-4 px-6 text-[10px] font-extrabold text-white/60 uppercase tracking-wider text-right">Actions</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-white/10">
-                  {clinicsList.map((clinic, idx) => (
-                    <tr key={idx} className="hover:bg-white/[0.02] transition-colors">
-                      <td className="py-4 px-6">
-                        <div className="flex flex-wrap items-center gap-2 sm:gap-3 w-full md:w-auto">
-                          <div className="w-8 h-8 rounded-full bg-[var(--color-surface-raised)] flex items-center justify-center">
-                            <Building className="w-4 h-4 text-white/70" />
-                          </div>
-                          <div>
-                            <p className="text-sm font-bold text-white">{clinic.name}</p>
-                            <p className="text-[11px] text-white/60">ID: {clinic.id}</p>
-                          </div>
-                        </div>
-                      </td>
-                      <td className="py-4 px-6">
-                        <p className="text-sm text-white/70">{clinic.address || 'N/A'}</p>
-                      </td>
-                      <td className="py-4 px-6 text-sm text-white/70">{clinic.phone || 'N/A'}</td>
-                      <td className="py-4 px-6">
-                        <span className={`px-3 py-1 rounded-full text-[10px] font-bold ${clinic.status === 'Active' ? 'bg-emerald-500/10 text-emerald-400 border border-emerald-500/20' : 'bg-white/10 text-white/50 border border-white/20'}`}>
-                          {clinic.status}
-                        </span>
-                      </td>
-                      <td className="py-4 px-6 text-right whitespace-nowrap">
-                        <button onClick={() => openEditClinic(clinic)} className="text-[11px] font-bold text-[#2563EB] hover:text-white transition-colors bg-[#2563EB]/10 px-3 py-1.5 rounded-lg">Edit</button>
-                        {canChangeClinicStatus && <button onClick={() => handleClinicStatus(clinic)} className="ml-2 text-[11px] font-bold text-white/70 hover:text-white transition-colors bg-white/10 px-3 py-1.5 rounded-lg">
-                          {clinic.status === 'Active' ? 'Deactivate' : 'Activate'}
-                        </button>}
-                      </td>
-                    </tr>
-                  ))}
-                  {clinicsList.length === 0 && (
-                    <tr>
-                      <td colSpan={5} className="py-8 px-6 text-center text-sm text-white/50">No clinics configured.</td>
-                    </tr>
-                  )}
-                </tbody>
-              </table>
-            </div>
-          </div>
-        );
-      default:
-        return null;
-    }
-  };
-
   return (
     <div className="animate-in fade-in duration-500 max-w-[1600px] mx-auto space-y-8 relative">
       
@@ -745,11 +606,18 @@ document.body
         <div className="bg-white/5 border border-white/10 rounded-[24px] p-8 text-white min-h-[580px] w-full">
            
            {/* Clinics & Facilities */}
-           {(localActiveMenu === 'clinics' || localActiveMenu === 'settings-clinics') && renderContent()}
+           {(localActiveMenu === 'clinics' || localActiveMenu === 'settings-clinics') && (
+             <ClinicDirectory organizationId={organizationId} canCreate={!!canCreateClinic}
+               canStatus={!!canChangeClinicStatus} canEdit={canPerform ? canPerform('clinics.update_clinic') : !!canCreateClinic}
+               canAssign={!!canPerform?.('clinics.assign_administrator')} />
+           )}
 
            {/* 1. GENERAL SETTINGS */}
            {localActiveMenu === 'general' && (
              <div className="space-y-8 animate-in fade-in">
+               {organizationId && canPerform?.('organizations.update_organization') && <div className="rounded-2xl border border-white/10 bg-white/5 p-5">
+                 <OrganizationProfile key={organizationId} id={organizationId} />
+               </div>}
                <div>
                   <h3 className="text-xl font-bold text-white mb-2 flex items-center gap-2">
                     <SettingsIcon className="w-5 h-5 text-[#2563EB]" /> General Settings
@@ -760,7 +628,7 @@ document.body
                <div className="h-px w-full bg-white/10"></div>
 
                <div className="space-y-6">
-                 <div className="grid grid-cols-2 gap-6">
+                 {!hasOrgProfile && <><div className="grid grid-cols-2 gap-6">
                    <div>
                      <label className="block text-[10px] font-extrabold text-white/50 uppercase tracking-wider mb-2">Practice Name</label>
                      <input 
@@ -798,6 +666,8 @@ document.body
                      </select>
                    </div>
 
+                   </div></>}
+                 <div className="grid grid-cols-2 gap-6">
                    <div>
                      <label className="block text-[10px] font-extrabold text-white/50 uppercase tracking-wider mb-2">Language Preferences</label>
                      <select 
@@ -1729,9 +1599,6 @@ document.body
              </div>
            )}
 
-           {/* Dynamically render extras */}
-           {renderContent()}
-
          </div>
       </div>
 
@@ -1837,61 +1704,6 @@ document.body
         document.body
       )}
 
-      {/* Add Clinic Modal */}
-      {showAddClinicModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
-          <div className="absolute inset-0 bg-black/60 backdrop-blur-sm" onClick={closeClinicModal}></div>
-          <div className="relative w-full max-w-md bg-[var(--color-surface)] border border-white/10 rounded-[24px] shadow-2xl p-6">
-            <button onClick={closeClinicModal} className="absolute top-4 right-4 text-white/60 hover:text-white transition-colors">
-              <X className="w-5 h-5" />
-            </button>
-            <h3 className="text-xl font-bold text-white mb-2">{editingClinicId ? 'Edit Clinic' : 'Add New Clinic'}</h3>
-            <p className="text-sm text-white/50 mb-6">{editingClinicId ? 'Update the clinic name and location.' : 'Create a new clinic location under your organization.'}</p>
-            
-            <div className="space-y-4">
-              <div>
-                <label className="block text-[11px] font-extrabold text-white/60 uppercase tracking-wider mb-2">Clinic Name</label>
-                <input 
-                  type="text"
-                  placeholder="e.g. City Heart North"
-                  value={newClinicName}
-                  onChange={(e) => setNewClinicName(e.target.value)}
-                  className="w-full bg-white/5 border border-white/10 rounded-[12px] py-2.5 px-4 text-sm font-bold text-white outline-none focus:border-[var(--color-surface-raised)] transition-colors"
-                />
-              </div>
-              <div>
-                <label className="block text-[11px] font-extrabold text-white/60 uppercase tracking-wider mb-2">Address</label>
-                <input 
-                  type="text"
-                  placeholder="e.g. 456 Medical Parkway, TX"
-                  value={newClinicAddress}
-                  onChange={(e) => setNewClinicAddress(e.target.value)}
-                  className="w-full bg-white/5 border border-white/10 rounded-[12px] py-2.5 px-4 text-sm font-bold text-white outline-none focus:border-[var(--color-surface-raised)] transition-colors"
-                />
-              </div>
-              <div>
-                <label className="block text-[11px] font-extrabold text-white/60 uppercase tracking-wider mb-2">Phone</label>
-                <input 
-                  type="text"
-                  placeholder="e.g. (555) 123-4567"
-                  value={newClinicPhone}
-                  onChange={(e) => setNewClinicPhone(e.target.value)}
-                  className="w-full bg-white/5 border border-white/10 rounded-[12px] py-2.5 px-4 text-sm font-bold text-white outline-none focus:border-[var(--color-surface-raised)] transition-colors"
-                />
-              </div>
-            </div>
-
-            <div className="mt-8 flex justify-end gap-3">
-              <button onClick={closeClinicModal} className="px-5 py-2.5 rounded-[12px] text-sm font-bold text-white/70 hover:text-white hover:bg-white/10 transition-colors cursor-pointer transition-colors">
-                Cancel
-              </button>
-              <button onClick={handleAddClinic} className="bg-[#2563EB] hover:bg-[#1D4ED8] text-white px-5 py-2.5 rounded-[12px] text-sm font-bold transition-colors">
-                {editingClinicId ? 'Save Clinic' : 'Create Clinic'}
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
 
     </div>
   );

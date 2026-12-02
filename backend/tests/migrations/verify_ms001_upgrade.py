@@ -87,7 +87,7 @@ def verify(base, url, ticket):
                                "VALUES('known','staffed@example.org','SECURITY:PASSWORD_CHANGE_FAILED','O-A','quiet')"))
             db.execute(sa.text("INSERT INTO settings(id,practice_name,org_id) VALUES "
                                "(2,'First organization preference','O-B'),(3,'Second organization preference','O-B')"))
-        migrate(CURRENT, url)
+        migrate(CURRENT, url, "r14_ms004_clinic_profiles")
         verify_session(CURRENT, url, ticket, before=False)
         with engine.connect() as db:
             owners = dict(db.execute(sa.text("SELECT id,org_id FROM clinics")).all())
@@ -99,7 +99,7 @@ def verify(base, url, ticket):
             historical = db.execute(sa.text("SELECT id,org_id,clinic_id,scope_source FROM audit_logs WHERE id IN ('known','legacy') ORDER BY id")).all()
             assert historical == [("known", "O-A", "quiet", "event"), ("legacy", None, None, "unresolved")]
             kept = db.execute(sa.text("SELECT practice_name,org_id FROM settings ORDER BY id")).all()
-            assert kept == [("Original preference", None), ("First organization preference", "O-B")]
+            assert kept == [("Original preference", None), ("First organization preference", "O-B"), ("O-A", "O-A")]
             archive = sa.Table("settings_duplicate_archive", sa.MetaData(), autoload_with=db)
             assert db.scalar(sa.select(archive.c.original_values))["practice_name"] == "Second organization preference"
             print("Original signed-in session accepted on base and rejected after upgrade.")
@@ -107,7 +107,26 @@ def verify(base, url, ticket):
             print("Upgraded owners:", sorted(owners.items()))
             print("Review rows:", sorted(review))
             print("Event scope:", historical)
-            print("Two active settings rows retained and one complete duplicate archived.")
+            print("Original settings retained, duplicate archived and missing organization defaults initialized.")
+        # The unowned fixtures are intentionally incomplete. An unattended rollout must stop here.
+        try:
+            migrate(CURRENT, url)
+        except subprocess.CalledProcessError:
+            with engine.connect() as db:
+                assert db.scalar(sa.text("SELECT version_num FROM alembic_version")) == "r14_ms004_clinic_profiles"
+        else:
+            raise AssertionError("Unreviewed legacy clinics were released")
+        # These ownership choices are explicit synthetic owner input, after checking the original history above.
+        with engine.begin() as db:
+            for cid, org in {"quiet": "O-A", "oldonly": "O-A", "conflict": "O-A", "orphan": "O-B", "staffed": "O-B"}.items():
+                db.execute(sa.text("UPDATE clinics SET org_id=:org, code=:code, email='test@example.org', "
+                                   "phone='+12025550123', address='Synthetic QA street', city='Boston', state='MA', "
+                                   "zip_code='02108', postal_verified_by='synthetic-reviewer', country='US', time_zone='America/New_York' WHERE id=:cid"),
+                           {"cid": cid, "org": org, "code": "QA-" + cid.upper()})
+        migrate(CURRENT, url)
+        with engine.connect() as db:
+            assert dict(db.execute(sa.text("SELECT id,organization_id FROM org_clinics")).all()) == before
+            assert db.scalar(sa.text("SELECT count(*) FROM clinics")) == 5
     finally:
         engine.dispose()
 

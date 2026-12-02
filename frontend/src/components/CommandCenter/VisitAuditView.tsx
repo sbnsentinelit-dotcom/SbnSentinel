@@ -1,4 +1,3 @@
-import type { ReactNode } from 'react';
 import { FlowTable } from './PatientFlowLayout';
 
 export type Evidence = {
@@ -23,12 +22,12 @@ function statusColor(status: string) {
   return 'bg-white/10 text-white/80';
 }
 
-export function VisitAuditView({ data, clinicSelector }: { data: Evidence; clinicSelector?: ReactNode }) {
+export function VisitAuditView({ data, clinicName }: { data: Evidence; clinicName?: string }) {
   return (
     <div className="animate-in fade-in duration-500 max-w-[1600px] mx-auto space-y-8">
       <div className="flex flex-col md:flex-row md:items-end justify-between gap-4">
         <h2 className="text-3xl font-extrabold text-white mb-1">Patient Flow</h2>
-        {clinicSelector}
+        {clinicName && <p className="text-sm font-semibold text-white/70">{clinicName}</p>}
       </div>
       <dl className="grid grid-cols-2 gap-4">
         {[['Visits in scope', data.total], ['Actions shown', data.actions.length]].map(([label, value]) => (

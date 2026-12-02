@@ -34,7 +34,7 @@ from app.models.patient_flow import (
     SOURCE_ROLE_OF_EVENT, VisitEventModel,
 )
 from app.services import workbook_dataset
-from app.services.patient_flow_policy import DEFAULT_FLOW_POLICY, PatientFlowPolicy, local_midnight_utc
+from app.services.patient_flow_policy import DEFAULT_FLOW_POLICY, PatientFlowPolicy, clinic_policy, local_midnight_utc
 
 PLAN_VERSION = "v3"
 HANDOFF_DESTINATION = "Consultation"
@@ -88,6 +88,17 @@ def plan_day(clinic_id: str, day: date, policy: PatientFlowPolicy = DEFAULT_FLOW
     rng = random.Random(f"{clinic_id}|{day.isoformat()}|{PLAN_VERSION}")
     open_utc = local_midnight_utc(day, policy) + timedelta(hours=policy.open_hour)
     span_minutes = (policy.close_hour - policy.open_hour) * 60 - 45
+    if policy.hours is not None:
+        from app.schemas.clinic import WEEK
+        shift = policy.hours.get(WEEK[day.weekday()])
+        if not shift:
+            return []
+        start = datetime.fromisoformat(f"{day}T{shift['start']}")
+        end = datetime.fromisoformat(f"{day}T{shift['end']}")
+        if end <= start:
+            end += timedelta(days=1)
+        open_utc = policy.to_utc(start)
+        span_minutes = max(0, int((policy.to_utc(end) - open_utc).total_seconds() // 60) - 45)
 
     count = rng.randint(40, 50)  # a busy outpatient day for 5 providers and 3 rooms
     arrivals = sorted(open_utc + timedelta(minutes=int(rng.triangular(0, span_minutes, span_minutes * 0.3)))
@@ -173,13 +184,16 @@ def _event_key(clinic_id: str, visit_id: str, event_type: str) -> str:
 
 
 def sync_generated_events(db: Session, clinic_id: str, now: Optional[datetime] = None, days: int = 7,
-                          policy: PatientFlowPolicy = DEFAULT_FLOW_POLICY) -> int:
+                          policy: Optional[PatientFlowPolicy] = None) -> int:
     """Stores the planned events whose time has passed (today and the previous `days` days) and
     creates the encounter record of each visit that has arrived. Returns the number of new events."""
     from app.services.patient_flow_service import (
         clinic_room_names, ensure_rooms, record_feed_heartbeat, refresh_encounter_cache)
 
     now = now or datetime.utcnow()
+    policy = policy or clinic_policy(db, clinic_id)
+    from app.services.clinic_lifecycle import require_active_clinic
+    require_active_clinic(db, clinic_id, lock=True)
     record_feed_heartbeat(clinic_id, now)
     today = policy.local_date(now)
     ensure_rooms(db, clinic_id)

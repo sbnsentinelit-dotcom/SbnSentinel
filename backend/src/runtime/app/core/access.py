@@ -11,9 +11,10 @@ the audit log with its actor, action and scope via record().
 """
 from app.core.authorization_errors import AuthorizationRefusal
 from datetime import datetime
+from uuid import uuid4
 from typing import Iterable, List, Optional
 
-from fastapi import HTTPException
+from fastapi import HTTPException, Response
 from sqlalchemy.orm import Session
 
 from app.models.user import User, UserRole, canonical_role
@@ -98,11 +99,14 @@ def visible_clinic_ids(db: Session, user: User, org_id: Optional[str] = None) ->
     if org_id and org_id != own:
         raise AuthorizationRefusal(status_code=403, detail="Cross-scope access denied")
     if is_org_wide(user):
-        return [c for (c,) in db.query(ClinicModel.id).filter(ClinicModel.org_id == own).all()]
+        query = db.query(ClinicModel.id).filter(ClinicModel.org_id == own)
+        if role_of(user) != R.ORGANIZATION_ADMINISTRATOR.value:
+            query = query.filter(ClinicModel.status != "Draft")
+        return [c for (c,) in query]
     if not user.clinic_id:
         raise AuthorizationRefusal(status_code=403, detail="Missing required clinic scope")
     query = db.query(ClinicModel.id).filter_by(id=user.clinic_id, org_id=own)
-    return [clinic_id for (clinic_id,) in query]
+    return [clinic_id for (clinic_id,) in query.filter(ClinicModel.status != "Draft")]
 
 
 def clinic_for(db: Session, user: User, clinic_id: str, write: bool = False):
@@ -116,7 +120,7 @@ def clinic_for(db: Session, user: User, clinic_id: str, write: bool = False):
     own = require_org(user)
     role = role_of(user)
     in_scope = clinic.org_id == own and (role in ORG_WIDE or clinic.id == user.clinic_id)
-    if not in_scope:
+    if not in_scope or (clinic.status == "Draft" and role != R.ORGANIZATION_ADMINISTRATOR.value):
         raise AuthorizationRefusal(status_code=404, detail="Clinic not found")
     if write and role not in CLINIC_EDITORS:
         raise AuthorizationRefusal(status_code=403, detail="Your role cannot change clinics")
@@ -152,12 +156,18 @@ def user_for(db: Session, actor: User, user_id: int) -> User:
     return target
 
 
-def org_is_suspended(db: Session, org_id: Optional[str]) -> bool:
+def organization_status(db: Session, org_id: Optional[str]) -> Optional[str]:
     if not org_id:
-        return False
+        return None
     from app.models.organization import OrganizationModel
-    org = db.query(OrganizationModel).filter(OrganizationModel.id == org_id).first()
-    return bool(org and (org.status or "").lower() == "suspended")
+    status = db.query(OrganizationModel.status).filter(OrganizationModel.id == org_id).scalar()
+    return status.lower() if status else None
+
+
+def audit_request_id(response: Response) -> str:
+    identifier = str(uuid4())
+    response.headers["X-Correlation-ID"] = identifier
+    return identifier
 
 
 def record(db: Session, actor, action: str, module: str, *, org_id: Optional[str] = None,

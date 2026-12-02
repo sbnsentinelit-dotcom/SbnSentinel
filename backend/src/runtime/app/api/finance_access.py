@@ -14,8 +14,6 @@ from app.models.user import User, UserRole
 PLATFORM = UserRole.SYSTEM_ADMINISTRATOR.value
 ORG = UserRole.ORGANIZATION_ADMINISTRATOR.value
 CLINIC = UserRole.CLINIC_ADMINISTRATOR.value
-PRACTICE = UserRole.PRACTICE_MANAGER.value
-AUDITOR = UserRole.READ_ONLY_AUDITOR.value
 
 
 def refuse(request, db, actor, status=403, target_type=None, target_id=None):
@@ -43,10 +41,8 @@ def valid_assignment(db, actor):
         id=actor.clinic_id, org_id=actor.org_id).first())
 
 
-# Owner-approved MS-002 grant matrix (2026-12-02): Practice Manager own clinic, Read-Only Auditor own
-# organization (read only). These must stay equal to the permission catalog's financial report grants.
-REPORT_READ = (PLATFORM, ORG, CLINIC, PRACTICE, AUDITOR)
-REPORT_WRITE = (ORG, CLINIC, PRACTICE)
+REPORT_READ = (PLATFORM, ORG, CLINIC)
+REPORT_WRITE = (ORG, CLINIC)
 BILLING_READ = (PLATFORM, ORG)
 BILLING_WRITE = (ORG,)
 

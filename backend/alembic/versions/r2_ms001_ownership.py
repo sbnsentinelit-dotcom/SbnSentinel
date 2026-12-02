@@ -108,9 +108,13 @@ def _reconcile_clinics(bind, insp, now):
                      "now": now})
         org_ids = {o for owners in explicit.values() for o in owners if o}
         have = {r[0] for r in bind.execute(sa.text("SELECT id FROM organizations"))}
-        for oid in sorted(org_ids - have):
-            bind.execute(sa.text("INSERT INTO organizations (id, name, status, time_zone, created_date, updated_at) "
-                                 "VALUES (:id, :id, 'Active', 'UTC', :now, :now)"), {"id": oid, "now": now})
+        if org_ids - have:
+            orgs_table = sa.Table("organizations", sa.MetaData(), autoload_with=bind)
+            for oid in sorted(org_ids - have):
+                values = dict(id=oid, name=oid, status="Active", time_zone="UTC", created_date=now, updated_at=now)
+                if "name_key" in orgs_table.c:
+                    values["name_key"] = " ".join(oid.split()).casefold()
+                bind.execute(orgs_table.insert().values(**values))
 
     def activity(cid):
         owners = set()

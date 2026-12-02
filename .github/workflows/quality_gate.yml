@@ -264,9 +264,9 @@ jobs:
         python -B -m alembic downgrade p7_waiting_room_evidence
         python -B -m alembic upgrade head
 
-    - name: MS-001 and MS-002 authorization regressions on PostgreSQL
+    - name: Identity, authorization, organization and clinic management on PostgreSQL
       run: |
-        pytest tests/integration/test_ms001_foundation.py tests/integration/test_pr8_remediation.py tests/integration/test_ms002_finance.py tests/integration/test_ms002_permissions.py -v
+        pytest tests/integration/test_ms001_foundation.py tests/integration/test_pr8_remediation.py tests/integration/test_ms002_finance.py tests/integration/test_ms002_permissions.py tests/integration/test_ms003_organizations.py tests/migrations/test_ms003_org_names.py tests/integration/test_ms004_clinics.py tests/integration/test_ms004_delivery.py -v
 
     - name: Check out the pre-MS-001 migration source
       uses: actions/checkout@v4
@@ -360,3 +360,4 @@ jobs:
         python -m pip install -r ../backend/requirements.txt
         npm install --prefix "$RUNNER_TEMP/ms001-browser" --no-save --no-package-lock playwright-core@1.62.1
         CHROME_BIN="$(command -v google-chrome)" NODE_PATH="$RUNNER_TEMP/ms001-browser/node_modules" python ../backend/tests/browser/run_ms001.py
+        CHROME_BIN="$(command -v google-chrome)" NODE_PATH="$RUNNER_TEMP/ms001-browser/node_modules" python ../backend/tests/browser/run_ms003.py

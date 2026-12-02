@@ -30,7 +30,7 @@ from app.models.encounter import EncounterModel
 from app.models.financial_reporting import FinancialPaymentReceiptModel
 from app.models.patient_flow import CANCELLED, CHECKED_OUT, VisitEventModel
 from app.services import workbook_dataset
-from app.services.patient_flow_policy import DEFAULT_FLOW_POLICY, PatientFlowPolicy
+from app.services.patient_flow_policy import PatientFlowPolicy, clinic_policy
 
 BILLING_VERSION = "v1"
 NO_CHARGE = "No Charge"
@@ -141,9 +141,10 @@ def plan_billing(visit_id: str, department: Optional[str], visit_day: date) -> O
 
 
 def update_generated_billing(db: Session, clinic_id: str, now: Optional[datetime] = None,
-                             policy: PatientFlowPolicy = DEFAULT_FLOW_POLICY) -> int:
+                             policy: Optional[PatientFlowPolicy] = None) -> int:
     """Brings the billing of the clinic's generated visits up to `now`. Returns how many changed."""
     now = now or datetime.utcnow()
+    policy = policy or clinic_policy(db, clinic_id)
     today = policy.local_date(now)
     open_rows = db.query(EncounterModel).filter(
         EncounterModel.clinic_id == clinic_id, EncounterModel.id.like("VIS-%"),
@@ -189,7 +190,7 @@ def _post_receipt(db: Session, clinic_id: str, enc: EncounterModel, bill: VisitB
     if db.query(FinancialPaymentReceiptModel.receipt_id).filter(
             FinancialPaymentReceiptModel.receipt_id == receipt_id).first():
         return
-    received = datetime.combine(bill.decided_on, datetime.min.time()) + timedelta(hours=12) - policy.offset
+    received = policy.to_utc(datetime.combine(bill.decided_on, datetime.min.time()) + timedelta(hours=12))
     db.add(FinancialPaymentReceiptModel(
         receipt_id=receipt_id, clinic_id=clinic_id,
         receipt_type="patient_selfpay" if enc.payer_network == "Self Pay" else "payer_payment",

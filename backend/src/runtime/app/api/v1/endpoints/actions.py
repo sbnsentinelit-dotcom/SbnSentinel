@@ -26,7 +26,7 @@ class ExecuteActionRequest(BaseModel):
 @router.post("/")
 async def create_operational_action(
     request: CreateActionRequest,
-    current_user: Any = Depends(get_current_user)   # grant: OA, CA, OM (MS-002 catalog); target clinic below
+    current_user: Any = Depends(get_current_user)
 ):
     """
     SESR-006: Create a Governed Operational Action based on a Human Decision.
@@ -170,13 +170,15 @@ async def create_operational_action(
 @router.post("/execute")
 async def execute_operational_action(
     request: ExecuteActionRequest,
-    current_user: Any = Depends(get_current_user),   # grant: OA, CA, OM (MS-002 catalog); action_for scopes it
+    current_user: Any = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
     """
     SESR-006: Validate execution eligibility and attempt action.
     """
-    action_for(db, current_user, request.action_id)
+    from app.services.clinic_lifecycle import require_active_clinic
+    action = action_for(db, current_user, request.action_id)
+    require_active_clinic(db, action.clinic_id)
     result = operational_execution_engine.execute_action(action_id=request.action_id)
 
     if result["status"] == "ERROR":

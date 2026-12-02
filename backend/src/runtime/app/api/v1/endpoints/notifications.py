@@ -26,7 +26,18 @@ def _scoped(db: Session, user: User):
     from app.core.access import ORG_WIDE, PLATFORM
     if role_of(user) not in PLATFORM | ORG_WIDE | CLINIC_BOUND:
         raise AuthorizationRefusal(status_code=403, detail="You don't have permission to do this.")
-    q = db.query(SignalModel)
+    from sqlalchemy import and_, or_
+    from app.models.clinic import ClinicDelivery
+    from app.services.evidence_retrieval import NOTIFICATION_SOURCE
+    delivered = db.query(ClinicDelivery.id).join(
+        UserNotificationPreferences, UserNotificationPreferences.user_id == ClinicDelivery.user_id
+    ).filter(ClinicDelivery.user_id == user.id, ClinicDelivery.channel == "desktop",
+             ClinicDelivery.status == "AVAILABLE", ClinicDelivery.clinic_id == SignalModel.clinic_id,
+             ClinicDelivery.source_id == SignalModel.id, UserNotificationPreferences.notify_desktop.is_(True)).exists()
+    q = db.query(SignalModel).filter(or_(
+        SignalModel.source.is_(None), SignalModel.source != NOTIFICATION_SOURCE, SignalModel.clinic_id.is_(None),
+        and_(user.is_active is True, user.role == "Clinic Administrator",
+             SignalModel.clinic_id == user.clinic_id, SignalModel.org_id == user.org_id, delivered)))
     if is_platform(user):
         return q
     q = q.filter(SignalModel.org_id == require_org(user))

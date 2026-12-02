@@ -5,7 +5,7 @@ from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_user
-from app.core.access import CLINIC_BOUND, is_platform, record, role_of
+from app.core.access import CLINIC_BOUND, ORG_WIDE, is_platform, record, role_of
 from app.core.permission_catalog import GROUPS, PUBLIC
 from app.db.database import get_db
 from app.models.authorization import RolePermission, UserRoleAssignment
@@ -18,6 +18,17 @@ ACCOUNT = {"auth.logout", "auth.record_activity", "auth.session_status", "auth.l
 KNOWN = {code for _, operations in GROUPS for code in operations}
 
 
+ARCHIVE_READS = {"organizations.get_organization", "organizations.list_organizations", "audit.get_audit_logs"}
+
+
+def archive_reviewer(db, actor):
+    if role_of(actor) not in ORG_WIDE or not actor.org_id:
+        return False
+    return db.query(UserRoleAssignment.user_id).join(RolePermission, RolePermission.role == UserRoleAssignment.role).filter(
+        UserRoleAssignment.user_id == actor.id, UserRoleAssignment.active.is_(True),
+        UserRoleAssignment.role == role_of(actor), RolePermission.permission.in_(ARCHIVE_READS)).first() is not None
+
+
 def resolve_permissions(db, actor):
     if not getattr(actor, "is_active", False):
         return set(), "inactive account"
@@ -25,12 +36,13 @@ def resolve_permissions(db, actor):
     assignment = db.get(UserRoleAssignment, actor.id)
     if not assignment or not assignment.active or assignment.role != role or role == "Unassigned":
         return set(), "missing, invalid or inactive primary assignment"
+    archived = False
     if not is_platform(actor):
         if not actor.org_id:
             return set(), "missing organization"
-        organization = db.query(OrganizationModel.id).filter(
-            OrganizationModel.id == actor.org_id, func.lower(OrganizationModel.status) == "active")
-        if not organization.first():
+        status = db.query(OrganizationModel.status).filter_by(id=actor.org_id).scalar()
+        archived = (status or "").lower() == "archived" and role in ORG_WIDE
+        if (status or "").lower() != "active" and not archived:
             return set(), "organization unavailable"
         if role in CLINIC_BOUND:
             if not actor.clinic_id:
@@ -43,6 +55,8 @@ def resolve_permissions(db, actor):
     rows = db.query(RolePermission.permission).filter_by(role=assignment.role)
     from app.core.config import settings
     grants = {code for code, in rows}
+    if archived:
+        return grants & ARCHIVE_READS, None
     production = settings.ENVIRONMENT.upper() in {"PROD", "PRODUCTION"}
     if production:
         grants.discard("encounters.trigger_seed_dubai")

@@ -37,6 +37,11 @@ class Settings(BaseSettings):
     SMTP_PASSWORD: str = ""
     BREVO_API_KEY: str = ""
 
+    # EHR deployment mappings: leave empty until the source owner confirms each extension.
+    EHR_SMS_VERIFIED_EXTENSION: str = ""
+    EHR_SMS_DELAY_OPT_IN_EXTENSION: str = ""
+    EHR_SMS_VALID_UNTIL_EXTENSION: str = ""
+
     # EHR
     EHR_CLIENT_ID: str = ""
     EHR_CLIENT_SECRET: str = ""

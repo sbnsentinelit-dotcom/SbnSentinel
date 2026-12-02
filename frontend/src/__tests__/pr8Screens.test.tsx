@@ -46,6 +46,26 @@ beforeEach(() => {
 });
 
 describe('PR #8 screens', () => {
+  test.each(['settings-clinics', 'clinics'])('%s shows one clinic directory with working Add and Edit controls', async (menu) => {
+    const row = { id: 'C-1', name: 'Harbor QA Clinic', status: 'Active', org_id: 'O-1' };
+    install(url => {
+      if (url.includes('/clinics/?')) return json([row]);
+      if (url.endsWith('/clinics/C-1')) return json(row);
+      if (url.endsWith('/registration-options')) return json({ parents: [{id:'O-1',name:'Harbor'}], countries:{AE:['Asia/Dubai']} });
+    });
+    render(<SettingsView activeMenuProp={menu} canCreateClinic />);
+
+    expect(await screen.findAllByText('Harbor QA Clinic')).toHaveLength(1);
+    expect(screen.getAllByRole('table')).toHaveLength(1);
+    expect(screen.getAllByRole('heading', { name: 'Clinics & Facilities' })).toHaveLength(1);
+    fireEvent.click(screen.getByRole('button', { name: 'Add Clinic' }));
+    expect(screen.getByRole('heading', { name: 'Add New Clinic' })).toBeTruthy();
+    fireEvent.click(await screen.findByRole('button', { name: 'Cancel' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Edit' }));
+    expect(screen.getByRole('heading', { name: 'Edit Clinic' })).toBeTruthy();
+    expect(await screen.findByDisplayValue('Harbor QA Clinic')).toBeTruthy();
+  });
+
   test('the heartbeat reports activity to the activity endpoint, not a read', async () => {
     install(() => json({ recorded: true }));
     vi.useFakeTimers();
@@ -209,12 +229,15 @@ describe('PR #8 screens', () => {
   });
 
   test('the Platform Administrator edits an organization name and time zone', async () => {
+    let org = { id: 'ORG-1', name: 'Org One', status: 'Active', users: 1, clinics: 1, country: 'US',
+      time_zone: 'America/New_York', address: '', legal_name: 'Org One LLC', display_name: 'Org One',
+      organization_code: 'ONE', contact_email: 'owner@example.org', contact_person: 'Org owner', contact_phone: '+12025550123' };
     install((url, method, body) => {
-      if (url.endsWith('/api/v1/organizations') && method === 'GET') {
-        return json([{ id: 'ORG-1', name: 'Org One', status: 'Active', users: 1, clinics: 1, time_zone: 'UTC' }]);
-      }
-      if (url.endsWith('/api/v1/organizations/ORG-1') && method === 'PATCH') {
-        return json({ id: 'ORG-1', name: body.name, time_zone: body.time_zone, status: 'Active' });
+      if (url.endsWith('/registration-options')) return json({ countries: { US: ['America/New_York','America/Chicago'] } });
+      if (url.endsWith('/api/v1/organizations') && method === 'GET') return json([org]);
+      if (url.endsWith('/api/v1/organizations/ORG-1')) {
+        if (method === 'PATCH') org = { ...org, ...body };
+        return json(org);
       }
       if (url.endsWith('/api/v1/super-admin/stats')) return json({ total_clinics: 1 });
       if (url.endsWith('/api/v1/pasme/health')) return json({ maintenance_mode: false, metrics: {}, modules: {} });
@@ -224,12 +247,12 @@ describe('PR #8 screens', () => {
     const tab = await screen.findByRole('button', { name: /Clinics \(Tenants\)/ }, { timeout: 4000 });
     await act(async () => { fireEvent.click(tab); });
     await act(async () => { fireEvent.click(await screen.findByRole('button', { name: 'Edit Org One' })); });
-    fireEvent.change(screen.getByLabelText('Organization Name'), { target: { value: 'Org One Renamed' } });
-    fireEvent.change(screen.getByLabelText('Time Zone'), { target: { value: 'Asia/Dubai' } });
-    await act(async () => { fireEvent.click(screen.getByText('Save Organization')); });
+    fireEvent.change(await screen.findByLabelText('Organization name'), { target: { value: 'Org One Renamed' } });
+    fireEvent.change(screen.getByLabelText('Time zone'), { target: { value: 'America/Chicago' } });
+    await act(async () => { fireEvent.click(screen.getByText('Save organization')); });
     const patch = calls.find(c => c.method === 'PATCH');
     expect(patch?.url).toMatch(/\/api\/v1\/organizations\/ORG-1$/);
-    expect(patch?.body).toEqual({ name: 'Org One Renamed', time_zone: 'Asia/Dubai' });
+    expect(patch?.body).toEqual({ name: 'Org One Renamed', time_zone: 'America/Chicago' });
     expect(await screen.findByText('Org One Renamed')).toBeTruthy();
   });
 

@@ -28,6 +28,8 @@ def _ok(payload):
 
 @pytest.fixture
 def mocked_pipeline():
+    assigned_user(org="ORG-RISK", clinic="CLINIC-RISK")
+
     class Permitted:
         is_permitted = True
 

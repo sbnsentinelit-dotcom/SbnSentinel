@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { ApiError, fetchWithAuth } from '@/utils/fetchWithAuth';
 import { FlowSnapshot, isQueueSnapshot } from '@/utils/patientFlow';
 import { PatientFlowView } from './PatientFlowView';
@@ -12,7 +12,7 @@ function isEvidence(value: unknown): value is Evidence {
       .every(field => typeof action[field] === 'string'));
 }
 
-export function PatientFlowScreen({ clinic, grants, clinicSelector }: { clinic: string; grants: ReadonlySet<string>; clinicSelector?: ReactNode }) {
+export function PatientFlowScreen({ clinic, clinicName, grants }: { clinic: string; clinicName?: string; grants: ReadonlySet<string> }) {
   const viewPreference = useRef<"queue" | "directory" | null>(null);
   const [result, setResult] = useState<FlowSnapshot | Evidence | null>(null);
   const [error, setError] = useState('');
@@ -37,7 +37,9 @@ export function PatientFlowScreen({ clinic, grants, clinicSelector }: { clinic: 
     void read();
     return () => { active = false; };
   }, [clinic, grants]);
-  if (error) return <>{clinicSelector}<p role="alert">{error}</p></>;
-  if (!result) return <>{clinicSelector}<p>Loading visits…</p></>;
-  return isEvidence(result) ? <VisitAuditView data={result} clinicSelector={clinicSelector} /> : <PatientFlowView key={JSON.stringify([...grants].sort())} grants={grants} initialFlow={result} clinicSelector={clinicSelector} viewPreference={viewPreference} />;
+  if (error) return <p role="alert">{error}</p>;
+  if (!result) return <p>Loading visits…</p>;
+  return isEvidence(result)
+    ? <VisitAuditView data={result} clinicName={clinicName} />
+    : <PatientFlowView key={JSON.stringify([...grants].sort())} grants={grants} initialFlow={result} clinicName={clinicName} viewPreference={viewPreference} />;
 }

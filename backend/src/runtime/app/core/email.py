@@ -6,7 +6,7 @@ import logging
 logger = logging.getLogger(__name__)
 
 
-def send_email(to_email: str, subject: str, body: str, is_html: bool = False):
+def send_email(to_email: str, subject: str, body: str, is_html: bool = False, *, timeout=None):
     import urllib.request
     import json
 
@@ -58,7 +58,7 @@ def send_email(to_email: str, subject: str, body: str, is_html: bool = False):
             msg.set_content(body)
 
         port = int(settings.SMTP_PORT) if settings.SMTP_PORT else 587
-        with smtplib.SMTP(settings.SMTP_SERVER, port) as server:
+        with smtplib.SMTP(settings.SMTP_SERVER, port, **({"timeout": timeout} if timeout is not None else {})) as server:
             if port == 587:
                 server.starttls()
             server.login(settings.SMTP_USER, settings.SMTP_PASSWORD)

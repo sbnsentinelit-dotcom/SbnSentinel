@@ -93,8 +93,15 @@ def retrieve_claim_evidence(db: Session, signal: SignalModel, requested_by: str,
 
 
 def _store_notification(db: Session, signal: SignalModel, claim_id: str, missing: List[str],
-                        inputs: Dict[str, Any], now: datetime) -> str:
+                        inputs: Dict[str, Any], now: datetime) -> Optional[str]:
     """A bell notification for a person: the evidence could not be found automatically."""
+    from app.services.clinic_delivery import queue_staff_alert
+    from app.services.clinic_lifecycle import require_active_clinic
+    clinic = None
+    if signal.clinic_id:
+        clinic = require_active_clinic(db, signal.clinic_id, lock=True)
+        if signal.org_id != clinic.org_id:
+            raise ValueError("Notification clinic does not match the signal organization")
     from app.services.risk_level_evaluator import DEFAULT_POLICY, _utc, local_time
     deadline = _utc(inputs.get("resubmission_deadline"))
     by = f" before {local_time(deadline, DEFAULT_POLICY)}" if deadline else ""
@@ -113,4 +120,6 @@ def _store_notification(db: Session, signal: SignalModel, claim_id: str, missing
         metadata_data={"notification": True, "about_signal": signal.id, "claim_id": claim_id,
                        "missing_evidence": missing, "patient_name": (signal.metadata_data or {}).get("patient_name")},
     ))
+    if clinic:
+        queue_staff_alert(db, clinic, notification_id)
     return notification_id

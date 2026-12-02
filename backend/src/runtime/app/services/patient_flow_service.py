@@ -45,7 +45,7 @@ from app.models.patient_flow import (
 )
 from app.services.waiting_room_rule import revised_rule
 from app.services import workbook_dataset
-from app.services.patient_flow_policy import DEFAULT_FLOW_POLICY, PatientFlowPolicy, local_midnight_utc
+from app.services.patient_flow_policy import DEFAULT_FLOW_POLICY, PatientFlowPolicy, clinic_policy, local_midnight_utc
 
 PERIODS = ("Today", "Yesterday", "Last 7 Days")
 STAGES = ["Check In", "Waiting", "Consultation", "Lab", "Billing", "Completed"]
@@ -54,7 +54,6 @@ _STAGE_OF_EVENT = {ARRIVED: "Check In", READY: "Waiting", CONSULT_START: "Consul
 DEFAULT_ROOMS = (("Room 1", "consult"), ("Room 2", "consult"), ("Room 3", "consult"), ("Lab", "lab"))
 ROOM_STATUSES = ("Available", "Occupied", "Cleaning")
 
-MESSAGING_CONNECTOR = "MOCK_PATIENT_MESSAGING_CONNECTOR"
 TELEPHONY_CONNECTOR = "MOCK_TELEPHONY_CONNECTOR"
 
 
@@ -340,15 +339,16 @@ def flow_summary(review: Dict[str, Any]) -> Dict[str, Any]:
 def _period_windows(period: str, now: datetime, policy: PatientFlowPolicy):
     """(mode, window_start, cutoff, prev_window_start, prev_cutoff, day_starts)"""
     today = policy.local_date(now)
+    local_now = policy.to_local(now)
     if period == "Yesterday":
-        cutoff = now - timedelta(days=1)
-        start = local_midnight_utc(today - timedelta(days=1), policy)
-        return "occupancy", start, cutoff, start - timedelta(days=1), cutoff - timedelta(days=1)
+        return ("occupancy", local_midnight_utc(today - timedelta(days=1), policy),
+                policy.to_utc(local_now - timedelta(days=1)), local_midnight_utc(today - timedelta(days=2), policy),
+                policy.to_utc(local_now - timedelta(days=2)))
     if period == "Last 7 Days":
-        start = local_midnight_utc(today - timedelta(days=6), policy)
-        return "period", start, now, start - timedelta(days=7), now - timedelta(days=7)
-    start = local_midnight_utc(today, policy)
-    return "occupancy", start, now, start - timedelta(days=1), now - timedelta(days=1)
+        return ("period", local_midnight_utc(today - timedelta(days=6), policy), now,
+                local_midnight_utc(today - timedelta(days=13), policy), policy.to_utc(local_now - timedelta(days=7)))
+    return ("occupancy", local_midnight_utc(today, policy), now,
+            local_midnight_utc(today - timedelta(days=1), policy), policy.to_utc(local_now - timedelta(days=1)))
 
 
 def _metrics(states: Dict[str, VisitState], mode: str, start: datetime, cutoff: datetime,
@@ -506,8 +506,9 @@ def _row(s: VisitState, enc: Optional[EncounterModel], policy: PatientFlowPolicy
 
 def snapshot(db: Session, clinic_id: str, period: str = "Today", department: Optional[str] = None,
              priority: Optional[str] = None, now: Optional[datetime] = None,
-             policy: PatientFlowPolicy = DEFAULT_FLOW_POLICY) -> Dict[str, Any]:
+             policy: Optional[PatientFlowPolicy] = None) -> Dict[str, Any]:
     """One clinic-scoped, read-only answer for the whole Patient Flow screen."""
+    policy = policy or clinic_policy(db, clinic_id)
     now = now or datetime.utcnow()
     period = period if period in PERIODS else "Today"
     mode, start, cutoff, prev_start, prev_cutoff = _period_windows(period, now, policy)
@@ -593,7 +594,7 @@ def snapshot(db: Session, clinic_id: str, period: str = "Today", department: Opt
     return {
         "clinic_id": clinic_id, "as_of": iso(now), "period": period, "mode": mode,
         "today": counts_today,
-        "cutoff": iso(cutoff), "timezone": policy.timezone_label,
+        "cutoff": iso(cutoff), "timezone": policy.timezone_label, "operating_status": policy.open_state(cutoff),
         "policy": {"id": policy.policy_id, "version": policy.version,
                    "delay_threshold_minutes": policy.delay_threshold_minutes,
                    "cleaning_minutes": policy.cleaning_minutes,
@@ -618,10 +619,16 @@ def visit_state(db: Session, clinic_id: Optional[str], visit_id: str, now: Optio
 
 
 def journey_for_visit(db: Session, visit_id: str, now: Optional[datetime] = None,
-                      policy: PatientFlowPolicy = DEFAULT_FLOW_POLICY) -> Optional[Dict[str, Any]]:
+                      policy: Optional[PatientFlowPolicy] = None, clinic_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
     """Stages and their times as recorded by the visit's events (None when the visit has none)."""
     now = now or datetime.utcnow()
-    st = visit_state(db, None, visit_id, now)
+    if clinic_id is None:
+        clinics = db.query(VisitEventModel.clinic_id).filter_by(visit_id=visit_id).distinct().limit(2).all()
+        if len(clinics) != 1:
+            return None
+        clinic_id = clinics[0][0]
+    policy = policy or clinic_policy(db, clinic_id)
+    st = visit_state(db, clinic_id, visit_id, now)
     if not st:
         return None
     stage_sources = {_STAGE_OF_EVENT[k]: v for k, v in st.sources.items() if k in _STAGE_OF_EVENT}
@@ -632,8 +639,9 @@ def journey_for_visit(db: Session, visit_id: str, now: Optional[datetime] = None
 
 
 def refresh_encounter_cache(db: Session, clinic_id: str, visit_ids: Iterable[str], now: datetime,
-                            policy: PatientFlowPolicy = DEFAULT_FLOW_POLICY) -> None:
+                            policy: Optional[PatientFlowPolicy] = None) -> None:
     """Keeps the encounter record of each visit in step with its events (other screens read it)."""
+    policy = policy or clinic_policy(db, clinic_id)
     ids = list(visit_ids)
     if not ids:
         return
@@ -675,9 +683,10 @@ def _free_consult_room(db: Session, clinic_id: str, now: datetime, policy: Patie
 
 
 def report_status(db: Session, clinic_id: str, visit_id: str, status: str, actor: str,
-                  now: Optional[datetime] = None, policy: PatientFlowPolicy = DEFAULT_FLOW_POLICY) -> Dict[str, Any]:
+                  now: Optional[datetime] = None, policy: Optional[PatientFlowPolicy] = None) -> Dict[str, Any]:
     """A person reports a visit's status from the queue. It is stored as a new event (with the
     actor), never as an overwrite. Delayed is calculated from the wait and cannot be set."""
+    policy = policy or clinic_policy(db, clinic_id)
     now = now or datetime.utcnow()
     st = visit_state(db, clinic_id, visit_id, now)
     if not st:
@@ -717,9 +726,10 @@ def report_status(db: Session, clinic_id: str, visit_id: str, status: str, actor
 
 
 def assign_room(db: Session, clinic_id: str, visit_id: str, room_name: str, actor: str,
-                now: Optional[datetime] = None, policy: PatientFlowPolicy = DEFAULT_FLOW_POLICY) -> Dict[str, Any]:
+                now: Optional[datetime] = None, policy: Optional[PatientFlowPolicy] = None) -> Dict[str, Any]:
     """Staff place a waiting patient in a free room (the consultation has not started yet), or give a
     room to a consultation that started without one (recorded with the actor)."""
+    policy = policy or clinic_policy(db, clinic_id)
     now = now or datetime.utcnow()
     st = visit_state(db, clinic_id, visit_id, now)
     if not st:
@@ -819,11 +829,21 @@ def _store_action(db: Session, **fields) -> PatientFlowActionModel:
     return action
 
 
+def current_suggestion(db, clinic_id, suggestion_id, now, policy):
+    events = _load_events(db, clinic_id, now - timedelta(days=2))
+    states = build_states([e for e in events if e.visit_id], now)
+    for item in compute_suggestions(states, now, policy, set()):
+        if item["id"] == suggestion_id:
+            return item, states[item["visit_id"]].patient_ref
+    return None, None
+
+
 def act_on_suggestion(db: Session, clinic_id: str, suggestion_id: str, decision: str, actor: str,
                       idempotency_key: Optional[str] = None, now: Optional[datetime] = None,
-                      policy: PatientFlowPolicy = DEFAULT_FLOW_POLICY) -> Dict[str, Any]:
+                      policy: Optional[PatientFlowPolicy] = None) -> Dict[str, Any]:
     """Approve (send the notification through the messaging connector) or dismiss a suggestion.
     The suggestion is recalculated first; one action per suggestion."""
+    policy = policy or clinic_policy(db, clinic_id)
     now = now or datetime.utcnow()
     key = idempotency_key or f"suggestion:{suggestion_id}"
     org_id = _clinic_owner(db, clinic_id)
@@ -839,10 +859,7 @@ def act_on_suggestion(db: Session, clinic_id: str, suggestion_id: str, decision:
         saved = _saved_action(db, org_id, clinic_id, operation, key, recorded_visit, suggestion_id)
         if saved:
             return _action_dict(saved)
-    events = _load_events(db, clinic_id, now - timedelta(days=2))
-    states = build_states([e for e in events if e.visit_id], now)
-    current = {s["id"]: s for s in compute_suggestions(states, now, policy, set())}
-    sug = current.get(suggestion_id)
+    sug, patient_ref = current_suggestion(db, clinic_id, suggestion_id, now, policy)
     if not sug:
         raise PatientFlowError("This suggestion no longer applies to the current queue.")
     saved = _saved_action(db, org_id, clinic_id, operation, key, sug["visit_id"], suggestion_id)
@@ -853,23 +870,36 @@ def act_on_suggestion(db: Session, clinic_id: str, suggestion_id: str, decision:
             db, org_id=org_id, idempotency_key=key, clinic_id=clinic_id, action_type="DISMISS_SUGGESTION",
             visit_id=sug["visit_id"], suggestion_id=suggestion_id, basis={**sug["basis"], "as_of": iso(now)},
             status="RECORDED", actor=actor))
-    st = states.get(sug["visit_id"])
-    recipient = _patient_contact(st.patient_ref if st else None)
-    if sug["type"] == "PROVIDER_RUNNING_LATE":
-        message = (f"Dear {sug['patient_name']}, {sug['provider']} is running about {sug['minutes_late']} "
-                   f"minutes late. Thank you for your patience.")
-    else:
-        message = (f"Dear {sug['patient_name']}, thank you for waiting. {sug['provider']} will see you "
-                   f"as soon as possible.")
-    if recipient:
-        status, receipt, detail = "SENT", _receipt("MSG", org_id, clinic_id, suggestion_id, recipient), None
-    else:
-        status, receipt, detail = "FAILED", None, "No contact number on file for this patient."
-    return _action_dict(_store_action(
-        db, org_id=org_id, idempotency_key=key, clinic_id=clinic_id, action_type="NOTIFY_PATIENT_DELAY",
-        visit_id=sug["visit_id"], suggestion_id=suggestion_id, recipient=recipient, message=message,
-        basis={**sug["basis"], "as_of": iso(now), "suggestion": sug["text"]}, status=status,
-        connector=MESSAGING_CONNECTOR, receipt_ref=receipt, detail=detail, actor=actor))
+    from app.models.clinic import ClinicDelivery
+    from app.services.clinic_delivery import PATIENT_MESSAGE, channel_enabled, dispatch
+    from app.services.clinic_lifecycle import require_active_clinic
+    from app.services.patient_sms_evidence import patient_destination
+    clinic = require_active_clinic(db, clinic_id, lock=True)
+    ref = patient_ref
+    allowed = channel_enabled(db, clinic, "sms") and patient_destination(db, clinic, sug["visit_id"], ref)
+    action_id = f"PFA-{uuid.uuid4().hex}"
+    action = PatientFlowActionModel(
+        org_id=org_id, clinic_id=clinic_id, idempotency_key=key, action_id=action_id,
+        visit_id=sug["visit_id"], suggestion_id=suggestion_id, action_type=operation, actor=actor,
+        basis={**sug["basis"], "as_of": iso(now)}, message=PATIENT_MESSAGE, connector="Twilio",
+        status="QUEUED" if allowed else "BLOCKED",
+        detail=None if allowed else "Clinic SMS is disabled or current verified patient consent is unavailable.")
+    db.add(action)
+    if allowed:
+        delivery = ClinicDelivery(clinic_id=clinic_id, source_id=action_id, patient_ref=ref, channel="sms", status="QUEUED")
+        db.add(delivery)
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        saved = _saved_action(db, org_id, clinic_id, operation, key, sug["visit_id"], suggestion_id)
+        if saved is None:
+            raise
+        return _action_dict(saved)
+    if allowed:
+        dispatch(db, delivery.id)
+        db.refresh(action)
+    return _action_dict(action)
 
 
 def visit_exists(db, clinic_id, visit_id):

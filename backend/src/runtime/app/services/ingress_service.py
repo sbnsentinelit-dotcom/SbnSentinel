@@ -144,6 +144,12 @@ class CanonicalIngressService:
         last_context_type = "Unknown"
 
         with SessionLocal() as db:
+            from app.models.connector import ConnectorModel
+            from app.services.clinic_lifecycle import require_active_clinic
+            from app.services.patient_sms_evidence import record_patient
+            connector = db.get(ConnectorModel, connector_id)
+            if connector and connector.clinic_id:
+                require_active_clinic(db, connector.clinic_id, lock=True)
             seen_in_batch = set()
             for r in records:
                 context_type = r.get("context_type", "Unknown")
@@ -286,6 +292,10 @@ class CanonicalIngressService:
                     with db.begin_nested():
                         db.add(evidence)
                         db.add(ledger_entry)
+                        db.flush()
+                        if context_type == "Patient" and connector and connector.clinic_id == resolved_clinic:
+                            record_patient(db, connector, detail, is_deleted, is_eligible,
+                                           source_version, evidence.retrieval_timestamp)
                     processed += 1
                     seen_in_batch.add(fact_key)
                 except exc.IntegrityError:

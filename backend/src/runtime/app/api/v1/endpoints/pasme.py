@@ -207,7 +207,7 @@ def get_all_rules(db: Session = Depends(get_db), current_user: User = Depends(
     CP-23: Authoritative projection from GovernanceRegistry.
     """
     from app.services.governance_registry import governance_registry
-    gov_rules = list(governance_registry._rules)      # the registry keeps its rule versions in a list
+    gov_rules = governance_registry.list_rule_versions()
     if not gov_rules:
         rules = db.query(RuleModel).all()
         return [
@@ -250,7 +250,7 @@ def toggle_rule(rule_id: str, db: Session = Depends(get_db), current_user: User 
     gov_rule_id = rule_id if rule_id.startswith("RULE-") else f"RULE-{rule_id}"
     gov_rule = governance_registry.get_rule_by_version(gov_rule_id, "V1")
     if not gov_rule:
-        for r in governance_registry._rules:
+        for r in governance_registry.list_rule_versions():
             if r.rule_id == rule_id or r.rule_id == f"RULE-{rule_id}":
                 gov_rule = r
                 break

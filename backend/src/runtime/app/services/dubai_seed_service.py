@@ -90,6 +90,9 @@ def ensure_demo_organization(db: Session):
     if org is None:
         now = datetime.utcnow()
         org = OrganizationModel(id=DEMO_ORG_ID, name=DEMO_ORG_NAME, status="Active", time_zone="Asia/Dubai",
+                                legal_name=DEMO_ORG_NAME, display_name=DEMO_ORG_NAME, organization_code="DEMO-UAE-01",
+                                contact_person="Demo Contact", contact_email="demo@example.org",
+                                contact_phone="+971500000001", country="AE",
                                 created_date=now, updated_at=now)
         db.add(org)
         db.commit()
@@ -268,6 +271,7 @@ def seed_dubai_data(db: Session):
     from app.core.config import get_deployment_currency
     curr = get_deployment_currency()
 
+    ensure_demo_organization(db)
     clinic_id = DEMO_CLINIC_ID
     clinic = db.query(ClinicModel).filter(ClinicModel.id == clinic_id).first()
     if not clinic:
@@ -275,7 +279,8 @@ def seed_dubai_data(db: Session):
             id=clinic_id,
             name="Sentinel UAE Medical Center - Dubai",
             address="Building 47, Dubai Healthcare City (DHCC), Dubai, UAE",
-            phone="+971 4 362 4700",
+            phone="+97143624700", code="DXB-CLINIC-01", email="dubai-demo@example.org",
+            city="Dubai", state="Dubai", zip_code="QA01", postal_verified_by="synthetic-fixture", country="AE", time_zone="Asia/Dubai",
             status="Active",
             org_id=DEMO_ORG_ID,
             created_at=datetime.utcnow(),
@@ -283,7 +288,6 @@ def seed_dubai_data(db: Session):
         )
         db.add(clinic)
         db.commit()
-    ensure_demo_organization(db)
     if clinic.org_id != DEMO_ORG_ID:
         raise ValueError("Resolve the demo clinic ownership before importing its workbook")
 

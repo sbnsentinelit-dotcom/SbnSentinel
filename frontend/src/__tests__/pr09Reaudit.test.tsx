@@ -27,6 +27,32 @@ const queue = {
   queue: [{ id: 'v1', visit_id: 'v1', patient_name: 'Fixture Patient', status: 'Waiting', stage_timestamps: {} }],
 };
 
+test('queue and workbook follow the dashboard clinic without a second clinic picker', async () => {
+  const grants = new Set([read, 'patients.get_all_uae_patients', 'encounters.get_all_encounters']);
+  const selected = (id: string) => <Provider store={store}>
+    <PatientFlowScreen key={id} clinic={id} clinicName={`Clinic ${id}`} grants={grants} />
+  </Provider>;
+  fetcher.mockImplementation(async path => {
+    const url = new URL(String(path), 'http://fixture.test');
+    const id = url.searchParams.get('clinic_id');
+    if (url.pathname.endsWith('/patients')) return json([{ patient_id: id, name: `Workbook ${id}` }]);
+    if (url.pathname.endsWith('/encounters')) return json([]);
+    return json({ ...queue, clinic_id: id, queue: [{ ...queue.queue[0], patient_name: `Queue ${id}` }] });
+  });
+
+  const view = render(selected('A'));
+  for (const id of ['A', 'B']) {
+    if (id === 'B') view.rerender(selected('B'));
+    expect(await screen.findByText(`Workbook ${id}`)).toBeTruthy();
+    expect(screen.getByText(`Clinic ${id}`)).toBeTruthy();
+    expect(screen.queryByLabelText('Clinical workspace clinic')).toBeNull();
+    if (id === 'B') expect(screen.queryByText('Workbook A')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Live Flow Queue' }));
+    expect(await screen.findByText(`Queue ${id}`)).toBeTruthy();
+    if (id === 'B') expect(screen.queryByText('Queue A')).toBeNull();
+  }
+});
+
 test('auditor receives only the approved history projection; invalid history is unavailable', async () => {
   const evidence = { projection: 'audit_summary', clinic_id: 'demo', total: 0, actions: [] };
   fetcher.mockResolvedValueOnce(json(evidence));

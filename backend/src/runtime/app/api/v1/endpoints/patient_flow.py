@@ -26,9 +26,11 @@ _WRITE_ROLES = [UserRole.SYSTEM_ADMINISTRATOR.value, UserRole.ORGANIZATION_ADMIN
                 UserRole.FRONT_DESK.value]
 
 
-def _clinic_for(user: User, db: Session, clinic_id: Optional[str]) -> str:
+def _clinic_for(user: User, db: Session, clinic_id: Optional[str], *, write=False) -> str:
     from app.api.case_scope import selected_clinic
-    return selected_clinic(db, user, clinic_id).id
+    from app.services.clinic_lifecycle import require_active_clinic
+    clinic = selected_clinic(db, user, clinic_id)
+    return require_active_clinic(db, clinic.id, lock=write).id
 
 
 def _actor(user: User) -> str:
@@ -90,7 +92,8 @@ def get_providers(clinic_id: Optional[str] = None, db: Session = Depends(get_db)
 @router.get("/visits/{visit_id}/actions")
 def get_visit_actions(visit_id: str, clinic_id: Optional[str] = Query(None), db: Session = Depends(get_db),
                       current_user: User = Depends(RoleChecker(_READ_ROLES))):
-    rows = flow.visit_actions(db, _clinic_for(current_user, db, clinic_id), visit_id)
+    from app.api.case_scope import selected_clinic
+    rows = flow.visit_actions(db, selected_clinic(db, current_user, clinic_id).id, visit_id)
     if current_user.role == UserRole.READ_ONLY_AUDITOR.value:
         return [{key: row.get(key) for key in ("action_id", "action_type", "status", "created_at")} for row in rows]
     return rows
@@ -103,7 +106,7 @@ class StatusReport(BaseModel):
 @router.post("/visits/{visit_id}/status")
 def post_visit_status(visit_id: str, body: StatusReport, clinic_id: Optional[str] = Query(None),
                       db: Session = Depends(get_db), current_user: User = Depends(RoleChecker(_WRITE_ROLES))):
-    clinic = _clinic_for(current_user, db, clinic_id)
+    clinic = _clinic_for(current_user, db, clinic_id, write=True)
     try:
         return flow.report_status(db, clinic, visit_id, body.status, _actor(current_user))
     except (LookupError, flow.PatientFlowError) as exc:
@@ -117,7 +120,7 @@ class RoomAssignment(BaseModel):
 @router.post("/visits/{visit_id}/room")
 def post_visit_room(visit_id: str, body: RoomAssignment, clinic_id: Optional[str] = Query(None),
                     db: Session = Depends(get_db), current_user: User = Depends(RoleChecker(_WRITE_ROLES))):
-    clinic = _clinic_for(current_user, db, clinic_id)
+    clinic = _clinic_for(current_user, db, clinic_id, write=True)
     try:
         return flow.assign_room(db, clinic, visit_id, body.room, _actor(current_user))
     except (LookupError, flow.PatientFlowError) as exc:
@@ -132,7 +135,7 @@ class ActionRequest(BaseModel):
 @router.post("/visits/{visit_id}/call")
 def post_visit_call(visit_id: str, body: ActionRequest, clinic_id: Optional[str] = Query(None),
                     db: Session = Depends(get_db), current_user: User = Depends(RoleChecker(_WRITE_ROLES))):
-    clinic = _clinic_for(current_user, db, clinic_id)
+    clinic = _clinic_for(current_user, db, clinic_id, write=True)
     try:
         return flow.call_patient(db, clinic, visit_id, _actor(current_user), body.idempotency_key)
     except (LookupError, flow.PatientFlowError) as exc:
@@ -143,7 +146,7 @@ def post_visit_call(visit_id: str, body: ActionRequest, clinic_id: Optional[str]
 def post_suggestion_approve(suggestion_id: str, body: ActionRequest, clinic_id: Optional[str] = Query(None),
                             db: Session = Depends(get_db),
                             current_user: User = Depends(RoleChecker(_WRITE_ROLES))):
-    clinic = _clinic_for(current_user, db, clinic_id)
+    clinic = _clinic_for(current_user, db, clinic_id, write=True)
     try:
         return flow.act_on_suggestion(db, clinic, suggestion_id, "approve", _actor(current_user), body.idempotency_key)
     except flow.PatientFlowError as exc:
@@ -154,7 +157,7 @@ def post_suggestion_approve(suggestion_id: str, body: ActionRequest, clinic_id: 
 def post_suggestion_dismiss(suggestion_id: str, body: ActionRequest, clinic_id: Optional[str] = Query(None),
                             db: Session = Depends(get_db),
                             current_user: User = Depends(RoleChecker(_WRITE_ROLES))):
-    clinic = _clinic_for(current_user, db, clinic_id)
+    clinic = _clinic_for(current_user, db, clinic_id, write=True)
     try:
         return flow.act_on_suggestion(db, clinic, suggestion_id, "dismiss", _actor(current_user), body.idempotency_key)
     except flow.PatientFlowError as exc:
@@ -170,7 +173,7 @@ class RoomCreate(BaseModel):
 @router.post("/rooms")
 def post_room(body: RoomCreate, clinic_id: Optional[str] = Query(None), db: Session = Depends(get_db),
               current_user: User = Depends(RoleChecker(_WRITE_ROLES))):
-    clinic = _clinic_for(current_user, db, clinic_id)
+    clinic = _clinic_for(current_user, db, clinic_id, write=True)
     name = body.name.strip()
     if not name:
         raise HTTPException(status_code=422, detail="Room name is required")
@@ -188,7 +191,7 @@ def post_room(body: RoomCreate, clinic_id: Optional[str] = Query(None), db: Sess
 @router.delete("/rooms/{room_id}")
 def delete_room(room_id: int, clinic_id: Optional[str] = Query(None), db: Session = Depends(get_db),
                 current_user: User = Depends(RoleChecker(_WRITE_ROLES))):
-    clinic = _clinic_for(current_user, db, clinic_id)
+    clinic = _clinic_for(current_user, db, clinic_id, write=True)
     room = db.query(ClinicRoomModel).filter(ClinicRoomModel.id == room_id, ClinicRoomModel.clinic_id == clinic).first()
     if not room:
         raise scoped_lookup_error(db, ClinicRoomModel.id, room_id)
@@ -207,7 +210,7 @@ class RoomStatus(BaseModel):
 @router.post("/rooms/{room_id}/status")
 def post_room_status(room_id: int, body: RoomStatus, clinic_id: Optional[str] = Query(None),
                      db: Session = Depends(get_db), current_user: User = Depends(RoleChecker(_WRITE_ROLES))):
-    clinic = _clinic_for(current_user, db, clinic_id)
+    clinic = _clinic_for(current_user, db, clinic_id, write=True)
     try:
         return flow.set_room_status(db, clinic, room_id, body.status, _actor(current_user))
     except (LookupError, flow.PatientFlowError) as exc:
@@ -221,7 +224,7 @@ class RoomDoctor(BaseModel):
 @router.post("/rooms/{room_id}/doctor")
 def post_room_doctor(room_id: int, body: RoomDoctor, clinic_id: Optional[str] = Query(None),
                      db: Session = Depends(get_db), current_user: User = Depends(RoleChecker(_WRITE_ROLES))):
-    clinic = _clinic_for(current_user, db, clinic_id)
+    clinic = _clinic_for(current_user, db, clinic_id, write=True)
     room = db.query(ClinicRoomModel).filter(ClinicRoomModel.id == room_id, ClinicRoomModel.clinic_id == clinic).first()
     if not room:
         raise scoped_lookup_error(db, ClinicRoomModel.id, room_id)

@@ -31,6 +31,14 @@ def verify_upgrade():
         engine.dispose()
         raise RuntimeError("Catalog round trip requires a new, empty test database")
     config = Config("alembic.ini")
+
+    def complete_clinic_review():
+        command.upgrade(config, "r14_ms004_clinic_profiles")
+        with engine.begin() as conn:
+            conn.execute(text("UPDATE clinics SET code='QA-MIG', email='qa@example.org', phone='+12025550123', "
+                              "address='QA Street', city='Boston', state='MA', zip_code='02108', postal_verified_by='synthetic-reviewer', country='US', "
+                              "time_zone='America/New_York', status='Active' WHERE id='qa-migration-clinic'"))
+
     command.upgrade(config, "head")
     # The baseline uses live metadata. Rebuild from r6 in this process so the
     # migration itself must create and seed the authorization tables.
@@ -44,6 +52,7 @@ def verify_upgrade():
                           "SELECT 'qa-migration-org', 'qa-migration-clinic', id, 'qa-before-rollout', 'Legacy fixture', CURRENT_TIMESTAMP "
                           "FROM users WHERE email='qa-migration@example.invalid'"))
         conn.execute(text("DELETE FROM role_permissions WHERE role='Staff User' AND permission='clinic_chat.messages'"))
+    complete_clinic_review()
     command.upgrade(config, "head")
     with engine.begin() as conn:
         assert conn.execute(text("SELECT track_reads FROM clinic_messages WHERE request_id='qa-before-rollout'")).scalar_one() in (0, False)
@@ -54,6 +63,7 @@ def verify_upgrade():
     command.downgrade(config, "r8_scoped_flow_receipts")
     with engine.begin() as conn:
         conn.execute(text("INSERT INTO role_permissions (role, permission) VALUES ('Staff User', 'clinic_chat.messages')"))
+    complete_clinic_review()
     command.upgrade(config, "head")
     with engine.connect() as conn:
         assert_catalog(conn)

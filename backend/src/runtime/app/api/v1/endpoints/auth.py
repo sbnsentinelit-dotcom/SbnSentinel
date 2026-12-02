@@ -11,7 +11,7 @@ from app.schemas.user import UserLogin, Token, UserResponse
 from app.core.security import verify_password, get_password_hash
 from app.core.config import settings
 from app.core import passwords
-from app.core.access import record, org_is_suspended, is_platform
+from app.core.access import record, organization_status, is_platform
 from app.services.data_audit_engine import data_audit_engine
 from app.services import session_service
 from app.api.deps import get_current_user
@@ -23,7 +23,10 @@ router = PermissionRouter()
 @router.get("/permissions")
 def permissions(current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     from app.api.permissions import effective_permissions
-    return {"permissions": sorted(effective_permissions(db, current_user))}
+    response = {"permissions": sorted(effective_permissions(db, current_user))}
+    if not is_platform(current_user) and organization_status(db, current_user.org_id) == "archived":
+        response["archived_org_id"] = current_user.org_id
+    return response
 
 
 _ip_rate_limits = {}
@@ -174,10 +177,13 @@ def login_access_token(user_in: UserLogin, request: Request, db: Session = Depen
         record(db, user, "SECURITY:FAILED_LOGIN_INACTIVE", "Authentication", correlation_id="Auth")
         db.commit()
         raise generic
-    if not is_platform(user) and org_is_suspended(db, user.org_id):
-        record(db, user, "SECURITY:FAILED_LOGIN_ORG_SUSPENDED", "Authentication", correlation_id="Auth")
+    status = organization_status(db, user.org_id) if not is_platform(user) else None
+    from app.api.permissions import archive_reviewer
+    if status in {"suspended", "draft"} or (status == "archived" and not archive_reviewer(db, user)):
+        record(db, user, f"SECURITY:FAILED_LOGIN_ORG_{status.upper()}", "Authentication", correlation_id="Auth")
         db.commit()
-        raise AuthorizationRefusal(status_code=403, detail="Your organization is suspended. Contact your platform administrator.")
+        message = "Your organization is suspended." if status == "suspended" else "Organization access is unavailable."
+        raise AuthorizationRefusal(status_code=403, detail=message + " Contact your platform administrator.")
 
     if canonical_role(user.role) != user.role:
         user.role = canonical_role(user.role)
@@ -403,6 +409,8 @@ def invitation_details(token: str, db: Session = Depends(get_db)):
     from app.models.organization import OrganizationModel
     from app.models.clinic import ClinicModel
     org = db.query(OrganizationModel).filter(OrganizationModel.id == user.org_id).first() if user.org_id else None
+    if org and (org.status or "").lower() in {"draft", "archived"}:
+        raise HTTPException(status_code=400, detail="This invitation link is unavailable")
     clinic = db.query(ClinicModel).filter(ClinicModel.id == user.clinic_id).first() if user.clinic_id else None
     return {"email": user.email, "full_name": user.full_name, "role": canonical_role(user.role),
             "role_label": ROLE_LABELS.get(canonical_role(user.role), user.role),
@@ -425,8 +433,19 @@ def accept_invite(payload: AcceptInviteRequest, db: Session = Depends(get_db), i
     if not payload.accept_terms:
         raise HTTPException(status_code=400, detail="Accept the terms of use to activate your account")
     passwords.validate(payload.new_password, payload.confirm_password, user.email)
-    if org_is_suspended(db, user.org_id):
+    status = organization_status(db, user.org_id)
+    if status == "suspended":
         raise AuthorizationRefusal(status_code=403, detail="Your organization is suspended")
+    if status in {"draft", "archived"}:
+        raise AuthorizationRefusal(status_code=403, detail="Organization access is unavailable")
+
+    from app.services.clinic_lifecycle import require_active_parent, require_active_clinic
+    if user.org_id:
+        require_active_parent(db, user.org_id, lock=True)
+    if user.clinic_id:
+        clinic = require_active_clinic(db, user.clinic_id, lock=True)
+        if clinic.org_id != user.org_id:
+            raise AuthorizationRefusal(403, "Clinic assignment is unavailable")
 
     passwords.consume(db, row)        # atomic: a second submission of the same link or code fails here
     now = datetime.utcnow()

@@ -46,19 +46,18 @@ def clinic_today(now_utc: Optional[datetime] = None) -> date:
     return now_utc.astimezone(timezone(clinic_offset())).date()
 
 
-def _receipts_by_day(query, start: date, end: date, currency: str) -> Dict[str, float]:
+def _receipts_by_day(query, start: date, end: date, currency: str, policy) -> Dict[str, float]:
     """Payments received per local day for the clinics in the (already scoped) encounter query."""
     from app.models.financial_reporting import FinancialPaymentReceiptModel as R
     clinics = [c for (c,) in query.with_entities(EncounterModel.clinic_id).distinct().all() if c]
     if not clinics:
         return {}
-    offset = clinic_offset()
-    lo = datetime.combine(start, datetime.min.time()) - offset
-    hi = datetime.combine(end + timedelta(days=1), datetime.min.time()) - offset
+    lo = policy.to_utc(datetime.combine(start, datetime.min.time()))
+    hi = policy.to_utc(datetime.combine(end + timedelta(days=1), datetime.min.time()))
     out: Dict[str, float] = {}
     for received, amount in db_session(query).query(R.received_date, R.amount).filter(
             R.clinic_id.in_(clinics), R.currency == currency, R.received_date >= lo, R.received_date < hi).all():
-        key = (received + offset).date().isoformat()
+        key = policy.local_date(received).isoformat()
         out[key] = out.get(key, 0.0) + float(amount or 0.0)
     return out
 
@@ -170,13 +169,11 @@ def status_breakdown(rows) -> List[Dict]:
     return [{"key": k, "label": lab, "count": counts.get(k, 0), "pct": p} for (k, lab), p in zip(keys, pcts)]
 
 
-def _hourly_series(query, today: date, currency: str, now_utc: Optional[datetime]) -> List[Dict]:
+def _hourly_series(query, today: date, currency: str, now_utc: Optional[datetime], policy) -> List[Dict]:
     """Today's points by clinic hour (opening hour up to the current hour), from visit and payment times."""
     from app.models.financial_reporting import FinancialPaymentReceiptModel as R
     from app.models.patient_flow import ARRIVED, CHECKED_OUT, VisitEventModel
-    from app.services.patient_flow_policy import DEFAULT_FLOW_POLICY as policy
-    offset = clinic_offset()
-    now_local = (now_utc or datetime.utcnow()) + offset
+    now_local = policy.to_local(now_utc or datetime.utcnow())
     last = policy.close_hour - 1 if now_local.date() > today else now_local.hour
     hours = list(range(policy.open_hour, max(policy.open_hour, min(last, policy.close_hour - 1)) + 1))
 
@@ -198,16 +195,17 @@ def _hourly_series(query, today: date, currency: str, now_utc: Optional[datetime
     for enc_id, st, amount in encs:
         t = times.get(enc_id, {})
         at = t.get(CHECKED_OUT) or t.get(ARRIVED)
-        rows_by_hour[bucket(at + offset if at else None)].append((None, st, 1, amount or 0.0))
+        rows_by_hour[bucket(policy.to_local(at) if at else None)].append((None, st, 1, amount or 0.0))
 
     received: Dict[int, float] = {h: 0.0 for h in hours}
     clinics = [c for (c,) in query.with_entities(EncounterModel.clinic_id).distinct().all() if c]
     if clinics:
-        lo = datetime.combine(today, datetime.min.time()) - offset
+        lo = policy.to_utc(datetime.combine(today, datetime.min.time()))
+        hi = policy.to_utc(datetime.combine(today + timedelta(days=1), datetime.min.time()))
         for at, amount in db_session(query).query(R.received_date, R.amount).filter(
                 R.clinic_id.in_(clinics), R.currency == currency, R.received_date >= lo,
-                R.received_date < lo + timedelta(days=1)).all():
-            received[bucket(at + offset)] += float(amount or 0.0)
+                R.received_date < hi).all():
+            received[bucket(policy.to_local(at))] += float(amount or 0.0)
 
     series = []
     for h in hours:
@@ -218,13 +216,15 @@ def _hourly_series(query, today: date, currency: str, now_utc: Optional[datetime
     return series
 
 
-def revenue_overview(query, period: str, today: date, currency: str, now_utc: Optional[datetime] = None) -> Dict:
+def revenue_overview(query, period: str, today: date, currency: str, now_utc: Optional[datetime] = None, policy=None) -> Dict:
     """`query` is the caller's scoped encounter query (clinic / organisation access already applied)."""
+    from app.services.patient_flow_policy import PatientFlowPolicy
+    policy = policy or PatientFlowPolicy(utc_offset_minutes=int(clinic_offset().total_seconds() / 60))
     start, end, prev_start, prev_end = period_bounds(period, today)
     rows = _rows_by_day(in_dates(query, start, end))
-    receipts = _receipts_by_day(query, start, end, currency)
+    receipts = _receipts_by_day(query, start, end, currency, policy)
     prev = _totals(_rows_by_day(in_dates(query, prev_start, prev_end)),
-                   sum(_receipts_by_day(query, prev_start, prev_end, currency).values()))
+                   sum(_receipts_by_day(query, prev_start, prev_end, currency, policy).values()))
     now = _totals(rows, sum(receipts.values()))
 
     per_day: Dict[str, List] = {}
@@ -232,7 +232,7 @@ def revenue_overview(query, period: str, today: date, currency: str, now_utc: Op
         per_day.setdefault(row[0], []).append(row)
     series = []
     if period == "today":
-        series = _hourly_series(query, today, currency, now_utc)
+        series = _hourly_series(query, today, currency, now_utc, policy)
     else:
         for d in _days(start, end):
             t = _totals(per_day.get(d.isoformat(), []), receipts.get(d.isoformat(), 0.0))

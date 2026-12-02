@@ -1,5 +1,6 @@
 from app.core.authorization_errors import AuthorizationRefusal
 from app.api.permissions import PermissionRouter
+from app.core.access import audit_request_id
 from app.models.audit import AuditLogModel
 from app.models.user import User, UserRole, ROLE_LABELS, canonical_role
 from app.api.deps import RoleChecker, get_current_user
@@ -125,14 +126,14 @@ def toggle_user_status(user_id: int, db: Session = Depends(get_db),
 
 @router.post("/users/invite")
 def invite_clinic_user(payload: Dict[str, Any], db: Session = Depends(get_db),
+                       correlation_id: str = Depends(audit_request_id),
                        actor: User = Depends(RoleChecker([UserRole.SYSTEM_ADMINISTRATOR.value]))):
     """
     The Platform Administrator invites an organization's administrator (or another approved role).
-    The organization is chosen by id, or created from its name when it does not exist yet. No password
+    Existing organizations are selected by ID. The legacy Create Tenant form supplies a new name. No password
     is set or shown: the user receives an invitation link, accepts the terms and chooses a password.
     """
     from datetime import timedelta
-    from sqlalchemy import func
     from app.core import passwords
     from app.core.access import ASSIGNABLE, record
     from app.core.config import settings as app_config
@@ -149,25 +150,13 @@ def invite_clinic_user(payload: Dict[str, Any], db: Session = Depends(get_db),
     if db.query(User).filter(User.email == email).first():
         raise HTTPException(status_code=409, detail="User with this email already exists")
 
-    org = None
-    if payload.get("org_id"):
-        org = db.query(OrganizationModel).filter(OrganizationModel.id == payload["org_id"]).first()
-        if org is None:
-            raise HTTPException(status_code=404, detail="Organization not found")
-    else:
-        org_name = (payload.get("organization") or payload.get("clinic_name") or "").strip()
-        if not org_name:
-            raise HTTPException(status_code=400, detail="Choose or name the organization")
-        org = db.query(OrganizationModel).filter(func.lower(OrganizationModel.name) == org_name.lower()).first()
-        if org is None:
-            now = datetime.utcnow()
-            org = OrganizationModel(name=org_name, status="Active", time_zone="UTC", created_date=now, updated_at=now)
-            db.add(org)
-            db.flush()
-            record(db, actor, "ORGANIZATION_CREATED", "Organization", org_id=org.id, target_type="organization",
-                   target_id=org.id, detail=f"name: {org_name!r} (with an invitation)")
-    if (org.status or "").lower() == "suspended":
-        raise HTTPException(status_code=409, detail="The organization is suspended")
+    if not payload.get("org_id"):
+        raise HTTPException(422, "Select an existing organization by ID before inviting its administrator")
+    org = db.get(OrganizationModel, payload["org_id"])
+    if org is None:
+        raise HTTPException(404, "Organization not found")
+    if (org.status or "").lower() != "active":
+        raise HTTPException(409, "Invitations require an active organization")
     clinic_id = _clinic_for_role(db, actor, role, org.id, payload.get("clinic_id"))
 
     new_user = User(email=email, hashed_password="", full_name=full_name, role=role, is_active=False,
@@ -177,7 +166,7 @@ def invite_clinic_user(payload: Dict[str, Any], db: Session = Depends(get_db),
     _, code, token = passwords.issue(db, email, "invite",
                                      timedelta(hours=int(getattr(app_config, "INVITE_EXPIRE_HOURS", 72))))
     record(db, actor, "USER_INVITED", "Administration", org_id=org.id, clinic_id=clinic_id, target_type="user",
-           target_id=new_user.id, detail=f"{email} as {role}")
+           target_id=new_user.id, detail=f"{email} as {role}", correlation_id=correlation_id)
     db.commit()
     db.refresh(new_user)
     sent = _send_invitation(new_user, code, token, actor)

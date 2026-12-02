@@ -19,20 +19,23 @@ export const AuditLogsView: React.FC = () => {
   const [searchTerm, setSearchTerm] = useState('');
   const [logTypeFilter, setLogTypeFilter] = useState<'all' | 'audit' | 'telemetry'>('all');
   const [isLoading, setIsLoading] = useState(true);
+  const [loadFailed, setLoadFailed] = useState(false);
 
   useEffect(() => {
     fetchLogs();
   }, []);
 
   const fetchLogs = async () => {
+    setIsLoading(true);
+    setLoadFailed(false);
     try {
       const res = await fetchWithAuth(`${process.env.NEXT_PUBLIC_BACKEND_URL}/api/v1/audit/`);
       if (res.ok) {
         const data = await res.json();
         setLogs(Array.isArray(data) ? [...data].reverse() : []);
       }
-    } catch (err) {
-      console.error('Failed to fetch audit logs:', err);
+    } catch {
+      setLoadFailed(true);
     } finally {
       setIsLoading(false);
     }
@@ -131,6 +134,10 @@ export const AuditLogsView: React.FC = () => {
                 <tr>
                   <td colSpan={5} className="py-12 text-center text-sm text-white/50">Retrieving secure audit trail...</td>
                 </tr>
+              ) : loadFailed ? (
+                <tr><td colSpan={6} role="alert" className="p-6 text-center">
+                  Audit history could not be loaded. <button className="underline" onClick={fetchLogs}>Retry</button>
+                </td></tr>
               ) : filteredLogs.length > 0 ? (
                 filteredLogs.map((log) => (
                   <tr key={log.id} className="hover:bg-white/5 transition-colors">

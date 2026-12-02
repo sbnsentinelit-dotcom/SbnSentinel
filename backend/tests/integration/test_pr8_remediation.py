@@ -22,6 +22,7 @@ import time
 import uuid
 from datetime import datetime, timedelta
 
+from test_ms001_foundation import org_profile, clinic_profile
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, text
@@ -142,7 +143,7 @@ def two_orgs(platform):
     out = {}
     for key in ("A", "B"):
         t = _tag()
-        org = client.post(f"{API}/organizations", headers=platform, json={"name": f"PR8 Org {key} {t}"})
+        org = client.post(f"{API}/organizations", headers=platform, json=org_profile(f"PR8 Org {key} {t}"))
         assert org.status_code == 201, org.text
         org_id = org.json()["id"]
         admin = f"pr8admin{key.lower()}-{t}@sentinel-test.com"
@@ -150,7 +151,7 @@ def two_orgs(platform):
         h = _h(admin)
         clinics = []
         for n in (1, 2):
-            c = client.post(f"{API}/clinics/", headers=h, json={"name": f"PR8 Clinic {key}{n} {t}", "address": f"Street {n}"})
+            c = client.post(f"{API}/clinics/", headers=h, json=clinic_profile(org_id, f"PR8 Clinic {key}{n} {t}", address=f"Street {n}"))
             assert c.status_code == 201, c.text
             clinics.append(c.json()["id"])
         out[key] = {"org": org_id, "admin": admin, "h": h, "clinics": clinics}
@@ -216,17 +217,11 @@ def test_a1_every_encounter_view_uses_one_scope(two_orgs, platform):
         email = f"pr8role-{_tag()}@sentinel-test.com"
         _db_user(email, role.value, org_id=a["org"], clinic_id=a["clinics"][0])
         headers = _h(email)
-        if role in (UserRole.CLINIC_ADMINISTRATOR, UserRole.PRACTICE_MANAGER):
-            # MS-002 grant matrix (2026-12-02): the Practice Manager reads and exports its own clinic's revenue.
+        if role == UserRole.CLINIC_ADMINISTRATOR:
             assert _totals(headers) == {"list": 2, "revenue_claims": 2, "revenue_charges": 150.0, "export": 2, "summary": 2}
-        elif role == UserRole.READ_ONLY_AUDITOR:
-            # Organization-wide read, no export.
-            assert client.get(f"{API}/encounters/revenue-overview", headers=headers).json()["total_claims"] == 3
-            assert client.get(f"{API}/encounters/export", headers=headers).status_code == 403
         else:
             for path in ("encounters/revenue-overview", "encounters/export"):
                 assert client.get(f"{API}/{path}", headers=headers).status_code == 403
-        if role != UserRole.CLINIC_ADMINISTRATOR:
             expected = 3 if role == UserRole.READ_ONLY_AUDITOR else 2
             assert client.get(f"{API}/encounters/summary-stats", headers=headers).json()["total_encounters"] == expected
             rows = client.get(f"{API}/encounters", headers=headers, params={"page": 1})
@@ -237,7 +232,7 @@ def test_a1_every_encounter_view_uses_one_scope(two_orgs, platform):
         if role != UserRole.READ_ONLY_AUDITOR:
             assert client.get(f"{API}/encounters/summary-stats", headers=headers,
                               params={"clinic_id": a["clinics"][1]}).status_code == 404
-    empty = client.post(f"{API}/organizations", headers=platform, json={"name": "Empty " + _tag()}).json()["id"]
+    empty = client.post(f"{API}/organizations", headers=platform, json=org_profile("Empty " + _tag())).json()["id"]
     email = f"pr8empty-{_tag()}@sentinel-test.com"
     _db_user(email, UserRole.ORGANIZATION_ADMINISTRATOR.value, org_id=empty)
     assert set(_totals(_h(email)).values()) == {0}

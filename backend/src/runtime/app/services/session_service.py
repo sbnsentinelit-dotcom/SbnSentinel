@@ -156,10 +156,11 @@ def validate(db: Session, token: str):
     row, reason = check(db, sid, user)
     if row is None:
         raise SessionEnded(401, f"Session ended ({reason})")
-    from app.core.access import org_is_suspended, is_platform
-    if not is_platform(user) and org_is_suspended(db, user.org_id):
-        from app.api.permissions import log_denial
-        log_denial(db, user, "session.access", "suspended organization", "organization", user.org_id)
+    from app.core.access import organization_status, is_platform
+    status = organization_status(db, user.org_id) if not is_platform(user) else None
+    from app.api.permissions import archive_reviewer, log_denial
+    if status in {"draft", "suspended"} or (status == "archived" and not archive_reviewer(db, user)):
+        log_denial(db, user, "session.access", f"{status} organization", "organization", user.org_id)
         raise SessionEnded(403, "Access denied")
     user._session_id = sid
     return user, row

@@ -230,14 +230,20 @@ def encounter_in_scope(db: Session, current_user: User, encounter_id: str, clini
     return enc
 
 
-def _period_bounds(period: Optional[str]):
+def _clinic_date(db, clinic_id):
+    from app.services.patient_flow_policy import clinic_policy
+    policy = clinic_policy(db, clinic_id) if clinic_id else None
+    return policy.local_date(datetime.utcnow()) if policy and policy.zone else None
+
+
+def _period_bounds(period: Optional[str], today=None):
     """(period key, start, end) for today / week / month in the clinic's local time."""
     from app.services import revenue_overview as rev
     try:
         key = rev.normalize_period(period)
     except ValueError as e:
         raise HTTPException(status_code=422, detail=str(e))
-    start, end, _ps, _pe = rev.period_bounds(key, rev.clinic_today())
+    start, end, _ps, _pe = rev.period_bounds(key, today or rev.clinic_today())
     return key, start, end
 
 
@@ -255,9 +261,11 @@ def get_revenue_overview(
     from app.services import revenue_overview as rev
     ids = report_clinics(request, db, current_user, org_id, clinic_id)
     query = legacy_encounter_query(db).filter(EncounterModel.clinic_id.in_(ids))
-    key, _start, _end = _period_bounds(period)
-    return rev.revenue_overview(query, key,
-                                rev.clinic_today(), get_deployment_currency())
+    from app.services.patient_flow_policy import clinic_policy
+    policy = clinic_policy(db, clinic_id) if clinic_id else None
+    today = policy.local_date(datetime.utcnow()) if policy and policy.zone else rev.clinic_today()
+    key, _start, _end = _period_bounds(period, today)
+    return rev.revenue_overview(query, key, today, get_deployment_currency(), policy=policy if policy and policy.zone else None)
 
 
 @router.get("/export")
@@ -276,7 +284,7 @@ def export_encounters(
     from app.services import revenue_overview as rev
     ids = report_clinics(request, db, current_user, org_id, clinic_id)
     query = legacy_encounter_query(db).filter(EncounterModel.clinic_id.in_(ids))
-    key, start, end = _period_bounds(period)
+    key, start, end = _period_bounds(period, _clinic_date(db, clinic_id))
     query = rev.status_filter(rev.in_dates(query, start, end),
                               billing_status)
     currency = get_deployment_currency()
@@ -331,7 +339,7 @@ def get_all_encounters(
             query = query.filter(EncounterModel.clinic_id.in_(visible_clinic_ids(db, current_user, org_id)))
         if period:
             from app.services.revenue_overview import in_dates
-            _key, start, end = _period_bounds(period)
+            _key, start, end = _period_bounds(period, _clinic_date(db, clinic_id))
             query = in_dates(query, start, end)
 
         if search:
@@ -472,7 +480,7 @@ def get_encounter_journey(
 
     # Visits with events: stages, times, status and wait come from the recorded events.
     from app.services.patient_flow_service import journey_for_visit
-    journey = journey_for_visit(db, enc.id)
+    journey = journey_for_visit(db, enc.id, clinic_id=enc.clinic_id)
 
     timestamps = dict(enc.stage_timestamps or {})
     current_stage = enc.journey_stage

@@ -16,8 +16,8 @@ export const tabPermissions: Record<string, string> = {
   'settings-notifications': 'notifications.get_preferences',
 };
 
-export function usePermissions() {
-  const [grants, setGrants] = useState<Set<string> | null>(null);
+export function useAuthorization() {
+  const [access, setAccess] = useState<{grants: Set<string> | null; archivedOrg: string | null}>({grants: null, archivedOrg: null});
   useEffect(() => {
     let active = true;
     let version = 0;
@@ -26,9 +26,9 @@ export function usePermissions() {
       try {
         const res = await fetchWithAuth('/api/v1/auth/permissions');
         const body = res.ok ? await res.json() : {};
-        if (active && current === version) setGrants(new Set(Array.isArray(body.permissions) ? body.permissions : []));
+        if (active && current === version) setAccess({grants: new Set(Array.isArray(body.permissions) ? body.permissions : []), archivedOrg: body.archived_org_id || null});
       } catch {
-        if (active && current === version) setGrants(new Set());
+        if (active && current === version) setAccess({grants: new Set(), archivedOrg: null});
       }
     }
     void refresh();
@@ -40,5 +40,9 @@ export function usePermissions() {
       window.clearInterval(interval);
     };
   }, []);
-  return grants;
+  return access;
+}
+
+export function usePermissions() {
+  return useAuthorization().grants;
 }

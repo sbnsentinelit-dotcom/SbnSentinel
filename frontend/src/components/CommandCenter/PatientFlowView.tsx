@@ -34,10 +34,10 @@ const parseSOAPNotes = (noteStr: string) => {
 const ModalPortal: React.FC<{ children: React.ReactNode }> = ({ children }) =>
   typeof document === 'undefined' ? null : createPortal(children, document.body);
 
-type FlowProps = { grants?: ReadonlySet<string>; initialFlow?: FlowSnapshot; clinicSelector?: React.ReactNode;
+type FlowProps = { grants?: ReadonlySet<string>; initialFlow?: FlowSnapshot; clinicName?: string;
   viewPreference?: React.RefObject<"queue" | "directory" | null> };
 
-export const PatientFlowView = ({ grants, initialFlow, viewPreference, clinicSelector }: FlowProps) => {
+export const PatientFlowView = ({ grants, initialFlow, viewPreference, clinicName }: FlowProps) => {
   const can = (permission: string) => grants?.has(permission) === true;
   const canEditChart = can('encounters.update_encounter');
   const canScan = can('insurance.simulate_ocr_scan');
@@ -181,7 +181,7 @@ export const PatientFlowView = ({ grants, initialFlow, viewPreference, clinicSel
   const fetchEncounters = async () => {
     if (!can('encounters.get_all_encounters')) { setIsLoadingEncounters(false); return; }
     try {
-      const response = await fetchWithAuth('/api/v1/encounters');
+      const response = await fetchWithAuth(scopeClinic ? '/api/v1/encounters?clinic_id=' + encodeURIComponent(scopeClinic) : '/api/v1/encounters');
       if (response && response.ok) {
         const data = await response.json();
         setEncounters(Array.isArray(data) ? data : []);
@@ -225,6 +225,7 @@ export const PatientFlowView = ({ grants, initialFlow, viewPreference, clinicSel
         page: String(page),
         page_size: String(size),
       });
+      if (scopeClinic) params.set('clinic_id', scopeClinic);
       if (search.trim()) params.append('search', search.trim());
       if (em !== 'All') params.append('emirate', em);
       if (pay !== 'All') params.append('payer', pay);
@@ -903,7 +904,7 @@ export const PatientFlowView = ({ grants, initialFlow, viewPreference, clinicSel
               🇦🇪 UAE Healthcare Dataset
             </span>
             <span className="text-[10px] font-bold text-white/50">
-              Sentinel UAE Medical Center - Dubai
+              {clinicName}
             </span>
           </div>
           <h2 className="text-3xl font-extrabold text-white mb-1">
@@ -911,13 +912,12 @@ export const PatientFlowView = ({ grants, initialFlow, viewPreference, clinicSel
           </h2>
           <p className="text-sm text-white/70 font-medium">
             {viewMode === 'queue'
-              ? 'Real-time tracking of patients across clinic locations.'
+              ? 'Real-time tracking of patients at the selected clinic.'
               : `Complete ${totalPatients} UAE Patient Records with MRN, Nationalities, Emirates, Insurance Payers & Member IDs from master clinical spreadsheet.`}
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-3">
-          {clinicSelector}
           {/* View Switcher: Live Flow vs 500 Patient Directory */}
           <div className="flex items-center gap-1.5 bg-white/5 border border-white/10 p-1 rounded-[14px]">
             <button
@@ -1607,6 +1607,9 @@ export const PatientFlowView = ({ grants, initialFlow, viewPreference, clinicSel
                 try {
                   const result = await postFlow<FlowActionResult>(`/suggestions/${encodeURIComponent(suggestion.id)}/${decision}`, { idempotency_key: `suggestion:${suggestion.id}` });
                   if (decision === 'dismiss') toast('Suggestion dismissed (recorded).', 'info');
+                  else if (result.status === 'SUBMITTED') toast('Delay update submitted. Delivery confirmation is pending.', 'info');
+                  else if (result.status === 'DELIVERED') toast('Delay update delivered.');
+                  else if (result.status === 'UNKNOWN') toast('Delivery is unconfirmed. Check the action history.', 'info');
                   else if (result.status === 'SENT') toast(`📨 Notification sent to ${suggestion.patient_name} (receipt ${result.receipt_ref}).`);
                   else toast(`Notification not sent: ${result.detail || result.status}`, 'error');
                 } catch (e) {

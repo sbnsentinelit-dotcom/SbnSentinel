@@ -82,6 +82,9 @@ def test_a023_organization_clinic_scope_enforcement():
         org_id="ORG-A",
         is_active=True
     )
+    from matrix_accounts import assigned_user
+    for org_id in ("ORG-A", "ORG-B"):
+        assigned_user(org=org_id)
     clinic_a1 = ClinicModel(id=f"CLN-A1-{uid}", org_id="ORG-A", name="Clinic A1", status="Active")
     clinic_a2 = ClinicModel(id=f"CLN-A2-{uid}", org_id="ORG-A", name="Clinic A2", status="Active")
     clinic_b = ClinicModel(id=f"CLN-B-{uid}", org_id="ORG-B", name="Clinic B", status="Active")

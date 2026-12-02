@@ -43,15 +43,44 @@ interface ClinicalReminder {
 }
 
 import { useRouter } from 'next/navigation';
-import { tabPermissions, usePermissions } from '@/hooks/usePermissions';
+import { tabPermissions, useAuthorization } from '@/hooks/usePermissions';
 
 export default function Dashboard() {
+  const { grants, archivedOrg } = useAuthorization();
+  if (!grants) return <div aria-label="Loading permissions" role="status" className="min-h-screen bg-[var(--color-canvas)]" />;
+  if (archivedOrg) return <ArchivedOrganization key={archivedOrg} id={archivedOrg} grants={grants} />;
+  return <ActiveDashboard grants={grants} />;
+}
+
+function ArchivedOrganization({ id, grants }: {id: string; grants: Set<string>}) {
+  const [record, setRecord] = useState<Record<string,string> | null>(null);
+  const [failure, setFailure] = useState('');
+  const showProfile = grants.has('organizations.get_organization');
+  useEffect(() => startSessionHeartbeat(), []);
+  useEffect(() => {
+    let active = true;
+    if (showProfile) fetchWithAuth('/api/v1/organizations/' + encodeURIComponent(id)).then(r => r.json())
+      .then(row => { if (active) setRecord(row); }).catch(() => { if (active) setFailure('Organization could not be loaded.'); });
+    return () => { active = false; };
+  }, [id, showProfile]);
+  return <main className="min-h-screen bg-[var(--color-canvas)] p-4 sm:p-8 text-white"><div className="mx-auto max-w-6xl space-y-6">
+    <header className="flex items-center justify-between gap-4 rounded-[24px] bg-[var(--color-surface)] border border-white/10 p-6">
+      <div><h1 className="text-xl font-bold">{showProfile && record ? record.name : 'Archived organization'}</h1>
+      <p className="text-sm text-white/60">Archived · Read-only</p>
+      {record?.organization_code && <p className="text-sm text-white/70">{record.organization_code} · {record.country} · {record.time_zone}</p>}
+      {failure && <p role="alert">{failure}</p>}</div>
+      <button className="rounded-2xl border border-white/10 px-4 py-2 font-bold" onClick={async () => {await signOut(); window.location.href='/';}}>Sign out</button>
+    </header>
+    {grants.has('audit.get_audit_logs') && <AuditLogsView />}
+  </div></main>;
+}
+
+function ActiveDashboard({grants}: {grants: Set<string>}) {
   const router = useRouter();
   const [isLoggedIn, setIsLoggedIn] = useState(false);
   const [isLoading, setIsLoading] = useState(true);
   const [isBooting, setIsBooting] = useState(true);
   const [requestedTab, setActiveTab] = useState('dashboard');
-  const grants = usePermissions();
   const can = (key: string) => grants?.has(key) === true;
   const canOpen = (tab: string) => can(tabPermissions[tab]);
   const activeTab = canOpen(requestedTab) ? requestedTab : 'denied';
@@ -1156,8 +1185,21 @@ export default function Dashboard() {
             {activeTab === 'signals' && <SignalFeed setActiveTab={setActiveTab} onSignalSelect={(id) => { setReturnTab('signals'); setActiveSignalId(id); setActiveTab('signals-detail'); }} />}
             {activeTab === 'signals-detail' && <SignalsDetailView initialSignalId={activeSignalId} onClose={() => { setActiveSignalId(null); setActiveTab(returnTab || 'intelligence'); }} />}
             {activeTab === 'connectors' && <ConnectorsView />}
-            {activeTab === 'patient-flow' && !scopeClinic && renderClinicSelector()}
-            {activeTab === 'patient-flow' && scopeClinic && grants && <PatientFlowScreen key={JSON.stringify([scopeClinic, uid, userRole])} clinic={scopeClinic} grants={grants} clinicSelector={renderClinicSelector()} />}
+            {activeTab === 'patient-flow' && (scopeClinic ? (
+              <PatientFlowScreen key={JSON.stringify([scopeClinic, uid, userRole])} clinic={scopeClinic}
+                clinicName={clinicOptions.find(option => option.id === scopeClinic)?.name} grants={grants} />
+            ) : (
+              <section className="rounded-[24px] border border-white/10 bg-white/5 p-6 text-white">
+                <h2 className="mb-2 text-2xl font-extrabold">Patient Flow</h2>
+                {canOpen('dashboard') && clinicDirectory ? <>
+                  <p className="text-sm text-white/70">Select a clinic in Command Center to view Patient Flow.</p>
+                  <button type="button" onClick={() => setActiveTab('dashboard')}
+                    className="mt-4 rounded-[12px] bg-[#2563EB] px-5 py-2.5 text-sm font-bold text-white hover:bg-[#1D4ED8]">
+                    Go to Command Center
+                  </button>
+                </> : <p className="text-sm text-white/70">You do not have access to select a clinic.</p>}
+              </section>
+            ))}
             {activeTab === 'schedule' && scopeClinic && <ScheduleOptimizerView key={scopeClinic} />}
             {activeTab === 'clinical-logs' && scopeClinic && <ClinicalLogsView key={scopeClinic} canExport={can('encounters.export_encounters')} canSeed={can('encounters.trigger_seed_dubai') && scopeClinic === 'DXB-CLINIC-01'} />}
             {activeTab === 'revenue-reports' && (!finance.report_view ? <AccessDeniedView onReturn={() => setActiveTab('dashboard')} /> : financeReady && <RevenueReportsView key={financeOrg} financeOrg={financeOrg} canExport={finance.report_export} />)}
@@ -1166,7 +1208,7 @@ export default function Dashboard() {
             {(activeTab === 'settings' || activeTab.startsWith('settings-')) && (
               (activeTab === 'settings-billing' && !finance.billing_view)
                 ? <AccessDeniedView onReturn={() => setActiveTab('dashboard')} /> 
-                : (activeTab !== 'settings-billing' || financeReady) && <SettingsView canPerform={can} actorId={String(uid)} canOpenTab={canOpen} canCreateClinic={can('clinics.create_clinic')} canChangeClinicStatus={can('clinics.set_clinic_status')}
+                : (activeTab !== 'settings-billing' || financeReady) && <SettingsView organizationId={currentUser?.org_id} canPerform={can} actorId={String(uid)} canOpenTab={canOpen} canCreateClinic={can('clinics.create_clinic')} canChangeClinicStatus={can('clinics.set_clinic_status')}
                     key={financeOrg} financeOrg={financeOrg} billingView={finance.billing_view && financeReady} billingManage={finance.billing_manage} onBillingPlan={setActivePlan}
                     activeMenuProp={activeTab === 'settings' || activeTab === 'settings-general' ? 'general' : activeTab === 'settings-ai' ? 'ai' : activeTab === 'settings-team' ? 'team' : activeTab === 'settings-notifications' ? 'notifications' : activeTab === 'settings-integrations' ? 'integrations' : activeTab === 'settings-billing' ? 'billing' : activeTab === 'settings-security' ? 'security' : activeTab === 'settings-clinics' ? 'settings-clinics' : 'general'}
                     onTabChange={(tabKey) => setActiveTab(tabKey)}

@@ -114,10 +114,11 @@ def test_d7_unsupported_connector_cannot_simulate_success(client, db_session: Se
     from app.services.connector_manager import connector_manager
     import asyncio
 
+    assigned_user(org="QA-D7", clinic="QA-D7-Clinic")
     db_session.query(ConnectorModel).delete()
-    unsupported_conn = ConnectorModel(
-        id="conn_unsupported_123", name="Unsupported Legacy EHR", type="EHR", status="Configured", config={"client_id": "test", "base_url": "http://test"}
-    )
+    unsupported_conn = ConnectorModel(clinic_id="QA-D7-Clinic",
+                                      id="conn_unsupported_123", name="Unsupported Legacy EHR", type="EHR", status="Configured", config={"client_id": "test", "base_url": "http://test"}
+                                      )
     db_session.add(unsupported_conn)
     db_session.commit()
 
@@ -131,28 +132,27 @@ def test_d7_unsupported_connector_cannot_simulate_success(client, db_session: Se
     assert unsupported_conn.failure_code == "UNSUPPORTED"
 
 
-def test_d7_connector_structured_failures(db_session: Session):
+def test_d7_connector_structured_failures(db_session: Session, monkeypatch):
     from app.services.connector_manager import connector_manager
     from app.integrations.vendors.practice_fusion.adapter import PracticeFusionAdapter
     from app.connectors.base_connector import ConnectorException
     import asyncio
 
+    assigned_user(org="QA-D7", clinic="QA-D7-Clinic")
     db_session.query(ConnectorModel).delete()
-    db_session.query(ConnectorModel).delete()
-    conn = ConnectorModel(
-        id="mock_conn_pf_test_fail", name="Practice Fusion", type="EHR", status="Configured",
-        config={"base_url": "mock", "client_id": "mock", "id": "mock", "auth": {"id": "mock", "private_key": "mock", "key_id": "mock", "token_endpoint": "mock"}}
-    )
+    conn = ConnectorModel(clinic_id="QA-D7-Clinic",
+                          id="mock_conn_pf_test_fail", name="Practice Fusion", type="EHR", status="Configured",
+                          config={"base_url": "mock", "client_id": "mock", "id": "mock", "auth": {"id": "mock", "private_key": "mock", "key_id": "mock", "token_endpoint": "mock"}}
+                          )
     db_session.add(conn)
     db_session.commit()
 
-    original_sync = PracticeFusionAdapter.sync
-
     # Mock sync to raise AUTHENTICATION_FAILED
+
     async def mock_auth_fail(self):
         raise ConnectorException("Auth failed", "AUTHENTICATION_FAILED")
 
-    PracticeFusionAdapter.sync = mock_auth_fail
+    monkeypatch.setattr(PracticeFusionAdapter, "sync", mock_auth_fail)
     asyncio.run(connector_manager.sync_connector("mock_conn_pf_test_fail"))
     db_session.refresh(conn)
     assert conn.failure_code == "AUTHENTICATION_FAILED"
@@ -160,7 +160,7 @@ def test_d7_connector_structured_failures(db_session: Session):
     # Mock timeout
     async def mock_timeout(self):
         raise ConnectorException("Timeout", "TIMEOUT")
-    PracticeFusionAdapter.sync = mock_timeout
+    monkeypatch.setattr(PracticeFusionAdapter, "sync", mock_timeout)
     asyncio.run(connector_manager.sync_connector("mock_conn_pf_test_fail"))
     db_session.refresh(conn)
     assert conn.failure_code == "TIMEOUT"
@@ -168,7 +168,7 @@ def test_d7_connector_structured_failures(db_session: Session):
     # Mock network
     async def mock_network(self):
         raise ConnectorException("Network", "NETWORK_UNAVAILABLE")
-    PracticeFusionAdapter.sync = mock_network
+    monkeypatch.setattr(PracticeFusionAdapter, "sync", mock_network)
     asyncio.run(connector_manager.sync_connector("mock_conn_pf_test_fail"))
     db_session.refresh(conn)
     assert conn.failure_code == "NETWORK_UNAVAILABLE"
@@ -176,7 +176,7 @@ def test_d7_connector_structured_failures(db_session: Session):
     # Mock invalid
     async def mock_invalid(self):
         raise ConnectorException("Invalid", "RESPONSE_INVALID")
-    PracticeFusionAdapter.sync = mock_invalid
+    monkeypatch.setattr(PracticeFusionAdapter, "sync", mock_invalid)
     asyncio.run(connector_manager.sync_connector("mock_conn_pf_test_fail"))
     db_session.refresh(conn)
     assert conn.failure_code == "RESPONSE_INVALID"
@@ -184,7 +184,7 @@ def test_d7_connector_structured_failures(db_session: Session):
     # Mock partial (handled by returning a dict with failure_code in new model, or raising exception)
     async def mock_partial(self):
         return {"status": "Failed", "failure_code": "PARTIAL"}
-    PracticeFusionAdapter.sync = mock_partial
+    monkeypatch.setattr(PracticeFusionAdapter, "sync", mock_partial)
     asyncio.run(connector_manager.sync_connector("mock_conn_pf_test_fail"))
     db_session.refresh(conn)
     assert conn.failure_code == "PARTIAL"
@@ -192,14 +192,11 @@ def test_d7_connector_structured_failures(db_session: Session):
     # Mock success clears failure_code
     async def mock_success(self):
         return {"status": "Success", "duration_ms": 100}
-    PracticeFusionAdapter.sync = mock_success
+    monkeypatch.setattr(PracticeFusionAdapter, "sync", mock_success)
     asyncio.run(connector_manager.sync_connector("mock_conn_pf_test_fail"))
     db_session.refresh(conn)
     assert conn.failure_code is None
     assert conn.status == "Healthy"
-
-    # Restore originals
-    PracticeFusionAdapter.sync = original_sync
 
 
 def test_d7_pf_failure_is_bounded(client, db_session: Session, override_deps):

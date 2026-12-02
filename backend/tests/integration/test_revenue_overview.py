@@ -45,7 +45,10 @@ def clinic():
     from app.models.organization import OrganizationModel
     with SessionLocal() as owner_db:
         if not owner_db.get(OrganizationModel, "ORG-REV"):
-            owner_db.add(OrganizationModel(id="ORG-REV", name="Revenue fixture"))
+            owner_db.add(OrganizationModel(id="ORG-REV", name="Revenue fixture", status="Active", organization_code="QA-REV",
+                                           legal_name="QA Revenue", display_name="QA Revenue", country="AE",
+                                           time_zone="Asia/Dubai", contact_person="QA Contact",
+                                           contact_email="qa@example.org", contact_phone="+971500000001"))
             owner_db.flush()
         owner_db.add(ClinicModel(id=clinic_id, name="Fixture clinic", org_id="ORG-REV"))
         owner_db.commit()

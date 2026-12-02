@@ -42,6 +42,23 @@ def migrate(backend, url, revision="head"):
                    env=env_for(backend, url), check=True, stdout=subprocess.DEVNULL)
 
 
+def upgrade_reviewed_fixture(url, engine):
+    """Complete the synthetic legacy clinic at the MS-004 review stage on both upgrade paths."""
+    migrate(CURRENT, url, "r14_ms004_clinic_profiles")
+    try:
+        with engine.begin() as conn:
+            result = conn.execute(sa.text(
+                "UPDATE clinics SET code='QA-LEGACY', email='clinic@example.org', phone='+12025550123', "
+                "address='42 QA Road', city='Boston', state='MA', zip_code='02108', "
+                "postal_verified_by='synthetic-reviewer', country='US', time_zone='America/New_York' "
+                "WHERE id='CLINIC-QA' AND org_id='ORG-QA'"
+            ))
+            assert result.rowcount == 1
+    finally:
+        engine.dispose()
+    migrate(CURRENT, url)
+
+
 def run_app(backend, url, code, **extra):
     """Run code against that revision's own application (fresh process); returns its JSON output."""
     prelude = """
@@ -186,7 +203,7 @@ def verify(base, previous, installed, dbs, report_path=None):
     dbs.create("installed", template="previous")
 
     # Corrected path: c48511b -> this revision
-    migrate(CURRENT, url)
+    upgrade_reviewed_fixture(url, dbs.engine("previous"))
     engine = dbs.engine("previous")
     after = rows(engine)
     with engine.connect() as c:
@@ -212,7 +229,7 @@ def verify(base, previous, installed, dbs, report_path=None):
     lost = rows(engine)
     engine.dispose()
     assert lost[screen][2:5] == (None, None, "unresolved") and lost[inactive][2:5] == (None, None, "unresolved"), lost
-    migrate(CURRENT, installed_url)
+    upgrade_reviewed_fixture(installed_url, dbs.engine("installed"))
     engine = dbs.engine("installed")
     with engine.connect() as c:
         listed = {str(r[0]): r[1] for r in c.execute(sa.text(

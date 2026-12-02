@@ -86,18 +86,24 @@ def test_generator_plan_is_deterministic_and_uses_workbook_people():
 @pytest.fixture
 def clinic():
     clinic_id = f"CLINIC-PF-{uuid.uuid4().hex[:6]}"
-    db = SessionLocal()
-    ensure_rooms(db, clinic_id)
-    db.commit()
-    db.close()
+    from test_ms001_foundation import org_profile, clinic_profile
+    from app.models.organization import OrganizationModel
     from app.models.clinic import ClinicModel
     with SessionLocal() as owner_db:
-        owner_db.add(ClinicModel(id=clinic_id, name="Fixture clinic", org_id="ORG-PF"))
+        if not owner_db.get(OrganizationModel, "ORG-PF"):
+            owner_db.add(OrganizationModel(id="ORG-PF", **org_profile("Patient Flow QA")))
+            owner_db.flush()
+        fields = clinic_profile("ORG-PF", "Fixture " + clinic_id)
+        fields.pop("postal_code_verified")
+        owner_db.add(ClinicModel(id=clinic_id, postal_verified_by="synthetic-owner", **fields))
+        owner_db.flush()
+        ensure_rooms(owner_db, clinic_id)
         owner_db.commit()
     yield clinic_id
     app.dependency_overrides.clear()
     db = SessionLocal()
-    for model in (VisitEventModel, PatientFlowActionModel, ClinicRoomModel, EncounterModel):
+    from app.models.clinic import ClinicDelivery, PatientDelayContact
+    for model in (ClinicDelivery, PatientDelayContact, VisitEventModel, PatientFlowActionModel, ClinicRoomModel, EncounterModel):
         db.query(model).filter(model.clinic_id == clinic_id).delete()
     db.query(ClinicModel).filter_by(id=clinic_id).delete()
     db.commit()
@@ -208,7 +214,7 @@ def test_staff_reports_are_recorded_as_events_and_delayed_is_calculated(clinic):
     assert journey["current_stage"] == "Consultation" and journey["stage_sources"]["Consultation"] == "manual"
 
 
-def test_suggestion_approval_sends_once_and_never_moves_the_patient(clinic):
+def test_unverified_suggestion_is_blocked_once_and_never_moves_the_patient(clinic):
     db = SessionLocal()
     _add(db, clinic, "C1", ARRIVED, 60, name="Hassan Ali", ref="PAT20260003")
     _add(db, clinic, "C1", CONSULT_START, 35, room="Room 1", name="Hassan Ali", ref="PAT20260003")
@@ -221,7 +227,7 @@ def test_suggestion_approval_sends_once_and_never_moves_the_patient(clinic):
     assert late["visit_id"] == "N1" and "running 15 mins late" in late["text"]
     first = client.post(f"/api/v1/patient-flow/suggestions/{late['id']}/approve", json={}).json()
     again = client.post(f"/api/v1/patient-flow/suggestions/{late['id']}/approve", json={}).json()
-    assert first["action_id"] == again["action_id"] and first["status"] == "SENT" and first["receipt_ref"]
+    assert first["action_id"] == again["action_id"] and first["status"] == "BLOCKED" and first["receipt_ref"] is None
     conflict = client.post(f"/api/v1/patient-flow/suggestions/{late['id']}/dismiss", json={})
     assert conflict.status_code == 409 and "receipt_ref" not in conflict.json()
     after = client.get("/api/v1/patient-flow").json()

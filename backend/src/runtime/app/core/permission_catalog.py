@@ -28,12 +28,12 @@ PUBLIC = {
 
 # Every change here requires a matching Alembic revision for existing deployments.
 GROUPS = (
-    # Create action for a named target clinic (grant matrix: OA, CA, OM)
-    ((ORG, CLINIC, OPS,), (
+    # Create action for a named target clinic
+    ((ORG,), (
         "actions.create_operational_action",
     )),
-    # Execute a recorded action and record its outcome (grant matrix: OA, CA, OM)
-    ((ORG, CLINIC, OPS,), (
+    # Execute a recorded action
+    ((CLINIC,), (
         "actions.execute_operational_action",
     )),
     # Record a human decision on a recommendation
@@ -41,7 +41,7 @@ GROUPS = (
         "decisions.record_human_decision",
     )),
     # Read decision basis, recommendation, lifecycle, outcome and history
-    ((PLATFORM, ORG, CLINIC, OPS, AUDITOR,), (
+    ((PLATFORM, ORG, CLINIC, AUDITOR,), (
         "action_lifecycle.get_action_lifecycle",
         "decision_basis.get_decision_basis",
         "decisions.get_recommendation_review",
@@ -50,8 +50,8 @@ GROUPS = (
         "history.get_reproduction",
         "outcomes.get_outcome_by_action",
     )),
-    # View revenue, daily receipts and financial reports (PM own clinic, RA own organization)
-    ((PLATFORM, ORG, CLINIC, PRACTICE, AUDITOR,), (
+    # View revenue, daily receipts and financial reports
+    ((PLATFORM, ORG, CLINIC,), (
         "encounters.get_revenue_overview",
         "financial_reports.get_ageing",
         "financial_reports.get_claim_register",
@@ -64,11 +64,11 @@ GROUPS = (
         "financial_reports.get_unpaid_lines",
     )),
     # Create financial report snapshot
-    ((ORG, CLINIC, PRACTICE,), (
+    ((ORG, CLINIC,), (
         "financial_reports.create_report_snapshot",
     )),
     # Export report or encounter billing CSV
-    ((ORG, CLINIC, PRACTICE,), (
+    ((ORG, CLINIC,), (
         "encounters.export_encounters",
         "financial_reports.download_snapshot_csv",
     )),
@@ -93,12 +93,16 @@ GROUPS = (
     # Create, suspend or reactivate an organization
     ((PLATFORM,), (
         "organizations.activate_organization",
+        "organizations.archive_organization",
         "organizations.create_organization",
         "organizations.suspend_organization",
+        "organizations.restore_organization",
     )),
     # Edit organization profile fields (an Organization Administrator only its own organization)
     ((PLATFORM, ORG,), (
+        "organizations.registration_options",
         "organizations.update_organization",
+        "organizations.update_preferences",
     )),
     # Review unresolved historical ownership
     ((PLATFORM,), (
@@ -113,10 +117,12 @@ GROUPS = (
     ((PLATFORM, ORG,), (
         "clinics.create_clinic",
         "clinics.set_clinic_status",
+        "clinics.assign_administrator",
     )),
     # Edit clinic details
     ((PLATFORM, ORG, CLINIC,), (
         "clinics.update_clinic",
+        "clinics.registration_options",
     )),
     # View team and assignable roles
     ((PLATFORM, ORG, CLINIC,), (
@@ -215,24 +221,21 @@ GROUPS = (
     ((PLATFORM,), (
         "encounters.trigger_seed_dubai",
     )),
-    # View signals, intelligence and live signal stream (OM own clinic, RA own organization)
-    ((PLATFORM, ORG, CLINIC, OPS, AUDITOR,), (
+    # View signals, intelligence and live signal stream
+    ((PLATFORM, ORG, CLINIC,), (
         "signals.get_daily_signal_stats",
         "signals.get_historical_signals",
         "signals.get_signal_summary",
         "signals.websocket_endpoint",
     )),
-    # Acknowledge a signal (grant matrix: OM acknowledge only)
-    ((PLATFORM, ORG, CLINIC, OPS,), (
-        "signals.acknowledge_signal",
-    )),
-    # Dismiss signal; request retrieval of linked evidence
+    # Acknowledge or dismiss signal; request retrieval of linked evidence
     ((PLATFORM, ORG, CLINIC,), (
+        "signals.acknowledge_signal",
         "signals.dismiss_signal",
         "signals.retrieve_signal_evidence",
     )),
     # View clinic severity checks
-    ((PLATFORM, ORG, CLINIC, OPS, AUDITOR,), (
+    ((PLATFORM, ORG, CLINIC, AUDITOR,), (
         "severity.get_checks",
     )),
     # Open dashboard, help and permitted quick actions

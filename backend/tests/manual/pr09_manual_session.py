@@ -68,7 +68,10 @@ def main():
         password = secrets.token_urlsafe(18) + "7a"
         now = datetime.utcnow() - timedelta(seconds=30)
         with SessionLocal() as db:
-            db.add(OrganizationModel(id=org, name="QA Organization", status="Active"))
+            db.add(OrganizationModel(id=org, name="QA Organization", status="Active", organization_code="QA-MANUAL",
+                                     legal_name="QA Organization", display_name="QA Organization", country="AE",
+                                     time_zone="Asia/Dubai", contact_person="QA Contact",
+                                     contact_email="contact@example.org", contact_phone="+971500000001"))
             db.add(ClinicModel(id=clinic, org_id=org, name="QA Clinic", status="Active"))
             for name, role in roles.items():
                 db.add(User(email=name + "@example.org", full_name="QA " + name, role=role,
