@@ -81,6 +81,8 @@ class ProcessingOrchestrator:
         priority: str = "Normal",
         correlation_id: Optional[str] = None,
         initiated_by: str = "system",
+        org_id: Optional[str] = None,
+        clinic_id: Optional[str] = None,
     ) -> OperationalEventModel:
         """
         SES-002 Layer 1 / SES-009 Async Queuing:
@@ -93,6 +95,8 @@ class ProcessingOrchestrator:
             if correlation_id:
                 existing_event = db.query(OperationalEventModel).filter(
                     OperationalEventModel.correlation_id == correlation_id,
+                    OperationalEventModel.org_id == org_id,
+                    OperationalEventModel.clinic_id == clinic_id,
                     OperationalEventModel.state == "PendingEvidence"
                 ).first()
                 if existing_event:
@@ -109,6 +113,7 @@ class ProcessingOrchestrator:
                     return existing_event
 
             event = OperationalEventModel(
+                org_id=org_id, clinic_id=clinic_id,
                 id=str(uuid.uuid4()),
                 correlation_id=correlation_id or str(uuid.uuid4()),
                 event_type=event_type,
@@ -922,6 +927,7 @@ class ProcessingOrchestrator:
         limit: int = 50,
         state: Optional[str] = None,
         event_type: Optional[str] = None,
+        clinic_id: Optional[str] = None,
     ) -> list:
         """
         Returns a list of recent pipeline events with optional filters.
@@ -930,6 +936,8 @@ class ProcessingOrchestrator:
         try:
             query = db.query(OperationalEventModel).order_by(
                 OperationalEventModel.received_at.desc())
+            if clinic_id:
+                query = query.filter(OperationalEventModel.clinic_id == clinic_id)
             if state:
                 query = query.filter(OperationalEventModel.state == state)
             if event_type:

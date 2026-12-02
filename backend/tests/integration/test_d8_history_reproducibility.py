@@ -1,5 +1,6 @@
 # flake8: noqa: E501
 import uuid
+from matrix_accounts import assigned_user
 import pytest
 from datetime import datetime
 from fastapi.testclient import TestClient
@@ -39,14 +40,11 @@ def client():
 
 
 def mock_get_current_user():
-    return User(id=1, email="admin@sbnsentinel.com", role="System Administrator", is_active=True)
+    return assigned_user()
 
 
 def mock_get_ordinary_user():
-    u = User(id=2, email="user@sbnsentinel.com", role="Organization Administrator", is_active=True)
-    u.org_id = "SYSTEM_GLOBAL"
-    u.clinic_id = None
-    return u
+    return assigned_user("Organization Administrator", "SYSTEM_GLOBAL")
 
 
 @pytest.fixture

@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { ClipboardList, Search, Filter, ShieldAlert, Download } from 'lucide-react';
+import { ClipboardList, Search, Filter, ShieldAlert } from 'lucide-react';
 import { fetchWithAuth } from '@/utils/fetchWithAuth';
 
 interface AuditLog {
@@ -86,19 +86,7 @@ export const AuditLogsView: React.FC = () => {
           </h2>
           <p className="text-white/70 mt-1.5 text-sm font-medium">Immutable, tamper-proof activity logs tracking platform operations, security events, and user logins.</p>
         </div>
-        <div className="flex flex-wrap items-center gap-2 sm:gap-3 w-full md:w-auto">
-          {/* DP-005: audit export is not part of V1. The control stays in place, disabled. */}
-          <button
-            type="button"
-            disabled
-            aria-disabled="true"
-            title="Audit export is not part of V1"
-            className="flex items-center justify-center gap-2 bg-[var(--color-surface-raised)] border border-white/10 text-white/50 font-bold text-xs px-4 py-2.5 rounded-[16px] premium-shadow whitespace-nowrap shrink-0 cursor-not-allowed opacity-60"
-          >
-            <Download className="w-4 h-4" />
-            Export Audit Log (Not in V1)
-          </button>
-        </div>
+        {/* Audit export is not part of V1 (DP-005); the owner chose to remove the control (MS-002 grant matrix Q11). */}
       </div>
 
       <div className="bg-gradient-to-br from-[var(--color-surface-raised)] to-[var(--color-surface)] border border-white/10 rounded-[24px] overflow-hidden p-6 shadow-[0_20px_50px_rgba(46,16,85,0.3)] text-white">

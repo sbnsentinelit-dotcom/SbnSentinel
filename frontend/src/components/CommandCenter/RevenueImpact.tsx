@@ -5,6 +5,7 @@ import { RootState } from '@/store';
 import { fetchWithAuth } from '@/utils/fetchWithAuth';
 
 interface RevenueImpactProps {
+  financeOrg?: string;
   setActiveTab?: (tab: string) => void;
 }
 
@@ -13,14 +14,14 @@ type DailyReceipt = { date: string; amount: number };
 const WEEKDAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 const shortAmount = (v: number) => (v >= 1000 ? `${Math.round(v / 100) / 10}K` : `${Math.round(v)}`);
 
-export const RevenueImpact: React.FC<RevenueImpactProps> = ({ setActiveTab }) => {
+export const RevenueImpact: React.FC<RevenueImpactProps> = ({ setActiveTab, financeOrg = '' }) => {
   const stats = useSelector((state: RootState) => state.signals.stats);
   const [receipts, setReceipts] = useState<DailyReceipt[]>([]);
   const [currency, setCurrency] = useState('AED');
 
   useEffect(() => {
     let cancelled = false;
-    fetchWithAuth(`${process.env.NEXT_PUBLIC_BACKEND_URL || ''}/api/v1/financial-reports/daily-receipts?days=7`)
+    fetchWithAuth(`${process.env.NEXT_PUBLIC_BACKEND_URL || ''}/api/v1/financial-reports/daily-receipts?days=7${financeOrg ? '&org_id=' + encodeURIComponent(financeOrg) : ''}`)
       .then(async (res) => {
         if (!res.ok) throw new Error(String(res.status));
         const body = await res.json();
@@ -28,7 +29,7 @@ export const RevenueImpact: React.FC<RevenueImpactProps> = ({ setActiveTab }) =>
       })
       .catch(() => { if (!cancelled) setReceipts([]); });
     return () => { cancelled = true; };
-  }, []);
+  }, [financeOrg]);
 
   // HC16 & CP-15 compliant: Never fabricate financial figures by multiplying action counts.
   // The trend below is drawn only from payments received (stored receipts).

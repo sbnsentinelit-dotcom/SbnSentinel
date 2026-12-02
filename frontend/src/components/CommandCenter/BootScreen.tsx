@@ -30,7 +30,7 @@ export const BootScreen: React.FC<BootScreenProps> = ({ onComplete }) => {
 
         // Fire off readiness check concurrently while animation starts
         const token = authStorage().getItem('token');
-        fetch(`${process.env.NEXT_PUBLIC_BACKEND_URL || ''}/api/v1/health/ready`, {
+        fetch(`${process.env.NEXT_PUBLIC_BACKEND_URL || ''}/api/v1/health/session-ready`, {
           headers: token ? { Authorization: `Bearer ${token}` } : {},
           cache: 'no-store'
         })

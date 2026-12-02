@@ -1,3 +1,4 @@
+import Link from 'next/link';
 import { fetchWithAuth } from '@/utils/fetchWithAuth';
 import React, { useState, useEffect } from 'react';
 import {
@@ -8,14 +9,46 @@ import {
 import { Button } from '@/components/UI/Button';
 
 interface SuperAdminProps {
+  canReadInvoices?: boolean;
   onLogout: () => void;
   user: any;
 }
 
-export const SuperAdminPanel: React.FC<SuperAdminProps> = ({ onLogout, user }) => {
+export const SuperAdminPanel: React.FC<SuperAdminProps> = ({ onLogout, user, canReadInvoices = false }) => {
   const [activeTab, setActiveTab] = useState('overview');
   const [stats, setStats] = useState<any>(null);
+  const [financeOrg, setFinanceOrg] = useState('');
+  const [revenue, setRevenue] = useState<string | null>(null);
+  useEffect(() => {
+    let active = true;
+    setRevenue(null);
+    if (financeOrg) fetchWithAuth('/api/v1/super-admin/stats?org_id=' + encodeURIComponent(financeOrg))
+      .then(r => r.json()).then(data => { if (active) setRevenue(data.platform_revenue_formatted); })
+      .catch(() => { if (active) setRevenue(null); });
+    return () => { active = false; };
+  }, [financeOrg]);
+  type InvoiceRow = { id: string; date: string | null; amount: number; currency: string; status: string };
+  const [invoiceResult, setInvoiceResult] = useState<{ org: string; rows?: InvoiceRow[] } | null>(null);
+  useEffect(() => {
+    let active = true;
+    setInvoiceResult(null);
+    if (activeTab === 'billing' && financeOrg && canReadInvoices) {
+      fetchWithAuth('/api/v1/billing/invoices?org_id=' + encodeURIComponent(financeOrg))
+        .then(async res => {
+          if (!res.ok) throw new Error();
+          const rows: InvoiceRow[] = await res.json();
+          if (active) setInvoiceResult({ org: financeOrg, rows });
+        }).catch(() => { if (active) setInvoiceResult({ org: financeOrg }); });
+    }
+    return () => { active = false; };
+  }, [financeOrg, activeTab, canReadInvoices]);
   const [clinics, setClinics] = useState<any[]>([]);
+  const financeSelector = <label className="mt-2 inline-flex max-w-full flex-wrap items-center gap-2 rounded-[16px] border border-white/10 bg-white/5 px-3 py-2 text-xs font-bold text-white">
+    <Building2 aria-hidden="true" className="h-4 w-4 shrink-0 text-white/70" />Financial organization
+    <select value={financeOrg} onChange={e => { setRevenue(null); setFinanceOrg(e.target.value); }} className="min-w-0 max-w-full cursor-pointer bg-transparent focus-visible:outline-2">
+      <option className="bg-[var(--color-surface)]" value="">Select organization</option>{clinics.map(c => <option className="bg-[var(--color-surface)]" key={c.id} value={c.id}>{c.name}</option>)}
+    </select>
+  </label>;
   const [usersList, setUsersList] = useState<any[]>([]);
   const [isLoading, setIsLoading] = useState(true);
   // Each part of the panel loads on its own: one failing request shows its own error and never
@@ -260,6 +293,9 @@ export const SuperAdminPanel: React.FC<SuperAdminProps> = ({ onLogout, user }) =
         </div>
 
         <div className="p-4 border-t border-white/10">
+          <Link href="/dashboard?view=finance" className="block px-4 py-3 text-sm font-bold">
+            Financial reports &amp; billing
+          </Link>
           <button onClick={onLogout} className="w-full flex items-center gap-3 px-4 py-3 rounded-2xl text-sm font-bold text-rose-500 hover:bg-rose-500/10 transition-colors">
             <LogOut className="w-4 h-4" /> Sign Out
           </button>
@@ -321,7 +357,7 @@ export const SuperAdminPanel: React.FC<SuperAdminProps> = ({ onLogout, user }) =
                     <DollarSign className="w-5 h-5" />
                   </div>
                   <p className="text-xs text-white/60 font-bold uppercase tracking-wider">Platform Revenue MRR</p>
-                  <p className="text-3xl font-black text-white mt-1">{(stats?.platform_revenue_formatted || '$0.00')}</p>
+                  <p className="text-3xl font-black text-white mt-1">{revenue ?? (financeOrg ? 'Unavailable' : 'Select organization')}</p>{financeSelector}
                 </div>
                 <div className="bg-gradient-to-br from-[var(--color-surface-raised)] to-[var(--color-surface)] p-6 rounded-2xl border border-white/10 border border-white/10 shadow-sm">
                   <div className="w-10 h-10 rounded-2xl bg-purple-500/20 text-purple-400 flex items-center justify-center mb-4">
@@ -621,7 +657,7 @@ export const SuperAdminPanel: React.FC<SuperAdminProps> = ({ onLogout, user }) =
               <div className="grid grid-cols-1 md:grid-cols-3 gap-6 mb-8">
                 <div className="p-5 bg-gradient-to-br from-gray-900 to-gray-800 rounded-2xl text-white shadow-lg">
                   <p className="text-white/50 text-xs font-bold uppercase tracking-wider mb-1">Stripe MRR</p>
-                  <p className="text-3xl font-black">{stats?.platform_revenue_formatted || '$0.00'}</p>
+                  <p className="text-3xl font-black">{revenue ?? (financeOrg ? 'Unavailable' : 'Select organization')}</p>{financeSelector}
                 </div>
                 <div className="p-5 border border-white/10 rounded-2xl">
                   <p className="text-white/60 text-xs font-bold uppercase tracking-wider mb-1">Pending Payouts</p>
@@ -632,21 +668,24 @@ export const SuperAdminPanel: React.FC<SuperAdminProps> = ({ onLogout, user }) =
                   <p className="text-3xl font-black text-rose-500">0</p>
                 </div>
               </div>
-              <h4 className="text-sm font-bold text-white mb-4">Recent Invoices</h4>
-              <div className="space-y-3">
-                {[1, 2, 3].map(i => (
-                  <div key={i} className="flex justify-between items-center p-4 border border-white/10 rounded-2xl">
-                    <div>
-                      <p className="text-sm font-bold text-white">INV-2026-00{i}</p>
-                      <p className="text-xs text-white/60">City Heart Clinic • Pro Plan</p>
-                    </div>
-                    <div className="text-right">
-                      <p className="text-sm font-bold text-white">$299.00</p>
-                      <p className="text-[10px] font-bold text-emerald-600 bg-emerald-50 px-2 py-0.5 rounded-full inline-block mt-1 uppercase">Paid</p>
-                    </div>
-                  </div>
-                ))}
-              </div>
+              {canReadInvoices && <>
+                <h4 className="text-sm font-bold text-white mb-4">Recent Invoices</h4>
+                <div className="space-y-3">
+                  {!financeOrg ? <p>Select an organization to view its invoices.</p>
+                    : invoiceResult?.org !== financeOrg ? <p>Loading invoices…</p>
+                    : !invoiceResult.rows ? <p role="alert">Unable to load invoices.</p>
+                    : invoiceResult.rows.length === 0 ? <p>No invoices for this organization.</p>
+                    : invoiceResult.rows.slice(0, 3).map(invoice => (
+                      <div key={invoice.id} className="flex justify-between items-center p-4 border border-white/10 rounded-2xl">
+                        <div><p className="text-sm font-bold">{invoice.id}</p><p className="text-xs">{invoice.date}</p></div>
+                        <div className="text-right">
+                          <p>{new Intl.NumberFormat(undefined, { style: 'currency', currency: invoice.currency }).format(invoice.amount)}</p>
+                          <p className="text-xs uppercase">{invoice.status}</p>
+                        </div>
+                      </div>
+                    ))}
+                </div>
+              </>}
             </div>
           )}
 
@@ -717,7 +756,7 @@ export const SuperAdminPanel: React.FC<SuperAdminProps> = ({ onLogout, user }) =
                 </div>
 
                 <div className="pt-6 border-t border-white/10 mt-6">
-                  <h4 className="text-sm font-bold text-white mb-4">Business Rules Engine (PASME Config)</h4>
+                  <h4 className="text-sm font-bold text-white mb-4">Business Rules Engine</h4>
                   <div className="space-y-3">
                     {pasmeRules.map(rule => (
                       <div key={rule.rule_id} className="flex items-center justify-between p-4 bg-white/5 border border-white/10 rounded-2xl">

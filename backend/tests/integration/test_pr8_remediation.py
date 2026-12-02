@@ -192,7 +192,6 @@ def _totals(h, clinic_id=None):
 
 
 def test_a1_every_encounter_view_uses_one_scope(two_orgs, platform):
-    initial = _totals(platform)
     a, b = two_orgs["A"], two_orgs["B"]
     _add_encounters({a["clinics"][0]: [100.0, 50.0], a["clinics"][1]: [25.0],
                      b["clinics"][0]: [999.0, 999.0, 999.0], b["clinics"][1]: [1.0]})
@@ -203,19 +202,39 @@ def test_a1_every_encounter_view_uses_one_scope(two_orgs, platform):
     # a clinic of another organization is not found, in every view
     for path in ("encounters", "encounters/revenue-overview", "encounters/export", "encounters/summary-stats"):
         assert client.get(f"{API}/{path}", headers=a["h"], params={"clinic_id": b["clinics"][0]}).status_code == 404
-    after = _totals(platform)
-    assert {key: after[key] - initial[key] for key in after} == {
-        "list": 7, "revenue_claims": 7, "revenue_charges": 3173.0, "export": 7, "summary": 7}
+    # MS-002 restricts financial reads to an explicitly selected tenant and exports to tenant admins.
+    assert client.get(f"{API}/encounters/revenue-overview", headers=platform).status_code == 400
+    selected = client.get(f"{API}/encounters/revenue-overview", headers=platform, params={"org_id": a["org"]})
+    assert selected.json()["total_claims"] == 3
+    assert client.get(f"{API}/encounters/export", headers=platform, params={"org_id": a["org"]}).status_code == 403
+    assert client.get(f"{API}/encounters/summary-stats", headers=platform).status_code == 400
+    assert client.get(f"{API}/encounters/summary-stats", headers=platform,
+                      params={"clinic_id": a["clinics"][0]}).json()["total_encounters"] == 2
     assert _totals(b["h"]) == {"list": 4, "revenue_claims": 4, "revenue_charges": 2998.0, "export": 4, "summary": 4}
     for role in (UserRole.CLINIC_ADMINISTRATOR, UserRole.STAFF_USER, UserRole.OPERATIONS_MANAGER,
                  UserRole.PRACTICE_MANAGER, UserRole.READ_ONLY_AUDITOR):
         email = f"pr8role-{_tag()}@sentinel-test.com"
         _db_user(email, role.value, org_id=a["org"], clinic_id=a["clinics"][0])
         headers = _h(email)
-        if role == UserRole.READ_ONLY_AUDITOR:
-            assert _totals(headers) == whole
-        else:
+        if role in (UserRole.CLINIC_ADMINISTRATOR, UserRole.PRACTICE_MANAGER):
+            # MS-002 grant matrix (2026-12-02): the Practice Manager reads and exports its own clinic's revenue.
             assert _totals(headers) == {"list": 2, "revenue_claims": 2, "revenue_charges": 150.0, "export": 2, "summary": 2}
+        elif role == UserRole.READ_ONLY_AUDITOR:
+            # Organization-wide read, no export.
+            assert client.get(f"{API}/encounters/revenue-overview", headers=headers).json()["total_claims"] == 3
+            assert client.get(f"{API}/encounters/export", headers=headers).status_code == 403
+        else:
+            for path in ("encounters/revenue-overview", "encounters/export"):
+                assert client.get(f"{API}/{path}", headers=headers).status_code == 403
+        if role != UserRole.CLINIC_ADMINISTRATOR:
+            expected = 3 if role == UserRole.READ_ONLY_AUDITOR else 2
+            assert client.get(f"{API}/encounters/summary-stats", headers=headers).json()["total_encounters"] == expected
+            rows = client.get(f"{API}/encounters", headers=headers, params={"page": 1})
+            if role == UserRole.READ_ONLY_AUDITOR:
+                assert rows.status_code == 403
+            else:
+                assert int(rows.headers["X-Total-Count"]) == expected
+        if role != UserRole.READ_ONLY_AUDITOR:
             assert client.get(f"{API}/encounters/summary-stats", headers=headers,
                               params={"clinic_id": a["clinics"][1]}).status_code == 404
     empty = client.post(f"{API}/organizations", headers=platform, json={"name": "Empty " + _tag()}).json()["id"]
@@ -237,7 +256,7 @@ def test_a1_create_update_and_journey_stay_in_scope(two_orgs):
         db.close()
     assert client.get(f"{API}/encounters/{enc_id}/journey", headers=a["h"]).status_code == 404
     assert client.put(f"{API}/encounters/{enc_id}", headers=a["h"], json={"diagnosis": "Changed"}).status_code == 404
-    assert client.delete(f"{API}/encounters/{enc_id}", headers=a["h"]).status_code == 404
+    assert client.delete(f"{API}/encounters/{enc_id}", headers=a["h"]).status_code == 403
     assert client.get(f"{API}/encounters/{enc_id}/journey", headers=b["h"]).status_code == 200
 
 
@@ -290,10 +309,12 @@ def test_a3_logout_closes_the_signal_stream(two_orgs, monkeypatch):
 def test_a3_an_ended_session_cannot_join_or_stay_in_chat(two_orgs):
     a = two_orgs["A"]
     token = _token(a["admin"])
-    room = f"org_{a['org']}"
+    room = f"clinic_{a['clinics'][0]}"
     with client.websocket_connect(f"{API}/pasme/chat/ws/{room}?token={token}", headers={"origin": ORIGIN}) as ws:
-        ws.send_json({"text": "hello"})
-        assert ws.receive_json()["text"] == "hello"
+        sent = client.post(f"{API}/pasme/chat/announcements", headers=a["h"], params={"clinic_id": a["clinics"][0]},
+                           json={"text": "hello", "request_id": str(uuid.uuid4())})
+        assert sent.status_code == 200
+        assert ws.receive_json()["event"] == "messages_changed"
         assert client.post(f"{API}/auth/logout", headers={"Authorization": f"Bearer {token}"}).status_code == 200
         time.sleep(1.1)                                    # past the chat's one-message-a-second limit
         ws.send_json({"text": "after logout"})
@@ -315,7 +336,7 @@ def test_a3_a_token_without_a_server_session_is_refused_everywhere(two_orgs):
     legacy = create_access_token({"sub": a["admin"], "uid": uid})
     r = client.get(f"{API}/auth/me", headers={"Authorization": f"Bearer {legacy}"})
     assert r.status_code == 401 and "reauthenticate" in r.json()["detail"]
-    for url in (f"{API}/signals/ws?token={legacy}", f"{API}/pasme/chat/ws/org_{a['org']}?token={legacy}"):
+    for url in (f"{API}/signals/ws?token={legacy}", f"{API}/pasme/chat/ws/clinic_{a['clinics'][0]}?token={legacy}"):
         with pytest.raises(WebSocketDisconnect):
             with client.websocket_connect(url, headers={"origin": ORIGIN}) as ws:
                 ws.receive_text()
@@ -746,7 +767,7 @@ def test_quiet_chat_closes_after_sign_out(two_orgs, monkeypatch):
     monkeypatch.setattr(chat, "CHAT_RECHECK_SECONDS", 0.1)
     a = two_orgs["A"]
     token = _token(a["admin"])
-    with client.websocket_connect(f"{API}/pasme/chat/ws/org_{a['org']}?token={token}", headers={"origin": ORIGIN}) as ws:
+    with client.websocket_connect(f"{API}/pasme/chat/ws/clinic_{a['clinics'][0]}?token={token}", headers={"origin": ORIGIN}) as ws:
         assert client.post(f"{API}/auth/logout", headers={"Authorization": f"Bearer {token}"}).status_code == 200
         with pytest.raises(WebSocketDisconnect) as closed:
             ws.receive_json()
@@ -1225,7 +1246,7 @@ def test_review_pipeline_events_are_read_by_the_platform_only(two_orgs, platform
         assert r.json()["total_events"] == db.query(EventModel).count()
     finally:
         db.close()
-    assert client.get(f"{API}/pipeline/events", headers=platform).status_code == 200
+    assert client.get(f"{API}/pipeline/events", headers=platform, params={"clinic_id": two_orgs["A"]["clinics"][0]}).status_code == 200
 
 
 def test_review_a_denied_role_check_closes_its_database_session(two_orgs, monkeypatch):

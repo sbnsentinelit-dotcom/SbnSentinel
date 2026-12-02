@@ -1,4 +1,6 @@
-from fastapi import APIRouter, Depends, HTTPException
+from app.core.authorization_errors import AuthorizationRefusal
+from app.api.permissions import PermissionRouter
+from fastapi import Depends
 from sqlalchemy.orm import Session
 from datetime import datetime, timezone
 import random
@@ -9,9 +11,11 @@ from app.db.database import get_db
 from app.models.insurance import PatientInsuranceModel
 from app.models.user import User, UserRole
 from app.api.deps import get_scoped_user
+from app.api.case_scope import selected_clinic
+from app.services.dubai_seed_service import DEMO_CLINIC_ID
 from app.schemas.insurance import PatientInsuranceCreate, PatientInsuranceResponse, OCRScanResponse
 
-router = APIRouter()
+router = PermissionRouter()
 
 
 @router.post("/ocr-scan", response_model=OCRScanResponse)
@@ -21,7 +25,7 @@ def simulate_ocr_scan(file_type: str = "image/png"):
     Extracts Payer Name, Member ID, Group Number, etc.
     """
     if getattr(settings, "ENVIRONMENT", "").upper() == "PRODUCTION" or not getattr(settings, "SYNTHETIC_TEST_ENABLED", False):
-        raise HTTPException(
+        raise AuthorizationRefusal(
             status_code=403,
             detail="Synthetic simulation disabled in production runtime. Requires source-verified document."
         )
@@ -61,6 +65,7 @@ def simulate_ocr_scan(file_type: str = "image/png"):
 @router.post("/verify-eligibility", response_model=PatientInsuranceResponse)
 def verify_patient_eligibility(
     insurance_in: PatientInsuranceCreate,
+    clinic_id: Optional[str] = None,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_scoped_user)
 ):
@@ -69,15 +74,16 @@ def verify_patient_eligibility(
     Saves or updates the record in the database.
     """
     if current_user.role == UserRole.READ_ONLY_AUDITOR.value:
-        raise HTTPException(status_code=403, detail="Read-Only Auditor cannot verify or modify insurance records")
+        raise AuthorizationRefusal(status_code=403, detail="Read-Only Auditor cannot verify or modify insurance records")
     if getattr(settings, "ENVIRONMENT", "").upper() == "PRODUCTION" or not getattr(settings, "SYNTHETIC_TEST_ENABLED", False):
-        raise HTTPException(
+        raise AuthorizationRefusal(
             status_code=403,
             detail="Synthetic clearinghouse simulation disabled in production runtime. Requires authenticated EDI 270/271 connection."
         )
+    clinic = selected_clinic(db, current_user, clinic_id)
     # Check if there is an existing record for the patient
     existing = db.query(PatientInsuranceModel).filter(
-        PatientInsuranceModel.patient_name == insurance_in.patient_name
+        PatientInsuranceModel.clinic_id == clinic.id, PatientInsuranceModel.patient_name == insurance_in.patient_name
     ).first()
 
     # Determine eligibility status (Deterministically check for test keywords
@@ -118,7 +124,7 @@ def verify_patient_eligibility(
         return existing
     else:
         new_record = PatientInsuranceModel(
-            patient_name=insurance_in.patient_name,
+            patient_name=insurance_in.patient_name, clinic_id=clinic.id,
             provider_name=insurance_in.provider_name,
             member_id=insurance_in.member_id,
             group_number=insurance_in.group_number,
@@ -139,6 +145,7 @@ def verify_patient_eligibility(
 @router.get("/patient-ref/{patient_ref}")
 def get_patient_insurance_by_ref(
     patient_ref: str,
+    clinic_id: Optional[str] = None,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_scoped_user)
 ):
@@ -149,8 +156,9 @@ def get_patient_insurance_by_ref(
     clinic's patient records.
     """
     from app.services.workbook_dataset import patients_by_ref
-    on_file = patients_by_ref().get(patient_ref)
-    record = db.query(PatientInsuranceModel).filter(PatientInsuranceModel.patient_name == patient_ref).first()
+    clinic = selected_clinic(db, current_user, clinic_id)
+    on_file = patients_by_ref().get(patient_ref) if clinic.id == DEMO_CLINIC_ID else None
+    record = db.query(PatientInsuranceModel).filter_by(clinic_id=clinic.id, patient_name=patient_ref).first()
     return {
         "patient_ref": patient_ref,
         "stored": PatientInsuranceResponse.model_validate(record).model_dump(mode="json") if record else None,
@@ -162,27 +170,30 @@ def get_patient_insurance_by_ref(
 @router.get("/patient/{patient_name}", response_model=Optional[PatientInsuranceResponse])
 def get_patient_insurance_details(
     patient_name: str,
+    clinic_id: Optional[str] = None,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_scoped_user)
 ):
     """
     Fetch stored insurance card details & eligibility status for a patient.
     """
-    record = db.query(PatientInsuranceModel).filter(
+    clinic = selected_clinic(db, current_user, clinic_id)
+    scoped = db.query(PatientInsuranceModel).filter_by(clinic_id=clinic.id)
+    record = scoped.filter(
         PatientInsuranceModel.patient_name == patient_name
     ).first()
-    if not record:
+    if not record and clinic.id == DEMO_CLINIC_ID:
         # Crosswalk by Patient_ID or MRN (Report 05 §05.5)
         try:
             from app.api.v1.endpoints.patients import _get_all_raw_patients
             for p in _get_all_raw_patients():
                 if p.get("patient_id") == patient_name or p.get("mrn") == patient_name:
                     resolved_name = f"{p.get('first_name')} {p.get('last_name')}"
-                    record = db.query(PatientInsuranceModel).filter(
+                    record = scoped.filter(
                         PatientInsuranceModel.patient_name == resolved_name
                     ).first()
                     if not record and p.get("member_id"):
-                        record = db.query(PatientInsuranceModel).filter(
+                        record = scoped.filter(
                             PatientInsuranceModel.member_id == p.get("member_id")
                         ).first()
                     break

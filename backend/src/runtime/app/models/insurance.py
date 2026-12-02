@@ -7,6 +7,7 @@ class PatientInsuranceModel(Base):
     __tablename__ = "patient_insurances"
 
     id = Column(Integer, primary_key=True, index=True, autoincrement=True)
+    clinic_id = Column(String, nullable=True)
     patient_name = Column(String, index=True, nullable=False)
     provider_name = Column(String, nullable=False)  # e.g., Blue Cross Blue Shield, Aetna, Cigna
     member_id = Column(String, nullable=False)      # Policy ID

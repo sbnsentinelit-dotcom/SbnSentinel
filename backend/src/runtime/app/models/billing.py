@@ -8,6 +8,8 @@ class Invoice(Base):
 
     id = Column(String, primary_key=True, index=True)
     user_id = Column(Integer, ForeignKey("users.id"))
+    org_id = Column(String, ForeignKey("organizations.id"), index=True)
+    plan_id = Column(String, nullable=True)
     amount = Column(Float, nullable=False)
     currency = Column(String, default="USD")
     status = Column(String, default="Pending")  # Pending, Paid, Failed
@@ -23,6 +25,7 @@ class Subscription(Base):
 
     id = Column(String, primary_key=True, index=True)
     user_id = Column(Integer, ForeignKey("users.id"))
+    org_id = Column(String, ForeignKey("organizations.id"), unique=True, index=True)
     plan_id = Column(String, nullable=False)
     status = Column(String, default="Active")  # Active, Cancelled, Halted
     start_date = Column(DateTime(timezone=True), server_default=func.now())

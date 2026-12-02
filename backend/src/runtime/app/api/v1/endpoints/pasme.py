@@ -1,23 +1,24 @@
 import asyncio
-import os
 import time
+import os
 
 try:
     import psutil
 except ImportError:
     psutil = None
-from app.api.deps import RoleChecker  # noqa
+from app.api.permissions import PermissionRouter
+from app.api.deps import RoleChecker, get_current_user
 from app.core.config import settings
 from app.db.database import get_db
 from app.models.rule import RuleModel
 from app.models.user import User, UserRole
 from app.schemas.audit import AuditLogCreate
 from app.services.data_audit_engine import data_audit_engine
-from fastapi import (APIRouter, Depends, HTTPException, WebSocket,
+from fastapi import (Depends, HTTPException, WebSocket,
                      WebSocketDisconnect)
 from sqlalchemy.orm import Session
 
-router = APIRouter()
+router = PermissionRouter()
 
 # Global maintenance mode flag (in-memory for V1)
 MAINTENANCE_MODE = False
@@ -25,48 +26,63 @@ MAINTENANCE_MODE = False
 # WebSocket Connection Manager for PASME Real-Time Chat
 
 
-def _chat_member_ok(token: str, room_id: str) -> bool:
-    """The token's server session is alive and its user may be in this room (same validator as HTTP)."""
+def room_clinic(db, user, room_id):
+    from app.api.permissions import effective_permissions
+    from app.core.access import visible_clinic_ids
+    if "pasme.websocket_chat" not in effective_permissions(db, user) or not room_id.startswith("clinic_"):
+        return None
+    clinic_id = room_id[len("clinic_"):]
+    from app.models.clinic import ClinicModel
+    clinic = db.get(ClinicModel, clinic_id)
+    if not clinic or (clinic.status or "").lower() != "active" or clinic_id not in (visible_clinic_ids(db, user) or []):
+        return None
+    return clinic_id
+
+
+@router.get("/chat/rooms")
+def chat_rooms(db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    from app.core.access import visible_clinic_ids
+    from app.models.clinic import ClinicModel
+    ids = visible_clinic_ids(db, user) or []
+    return [{"id": c.id, "name": c.name} for c in db.query(ClinicModel).filter(
+        ClinicModel.id.in_(ids), ClinicModel.status.ilike("active")).order_by(ClinicModel.name)]
+
+
+def _chat_identity(token, room_id):
+    from app.api.permissions import log_denial
     from app.db.database import SessionLocal
     from app.services.session_service import SessionEnded, validate
-    db = SessionLocal()
-    try:
-        user, _ = validate(db, token)
-        return user.role == UserRole.SYSTEM_ADMINISTRATOR.value or room_id == f"org_{user.org_id}"
-    except SessionEnded:
-        return False
-    finally:
-        db.close()
+    with SessionLocal() as db:
+        try:
+            user, _ = validate(db, token)
+        except SessionEnded:
+            return None
+        if room_clinic(db, user, room_id):
+            return user.id
+        log_denial(db, user, "pasme.websocket_chat", "clinic membership")
+        return None
 
 
 class ConnectionManager:
     def __init__(self):
         self.active_connections = {}
 
-    async def connect(self, websocket: WebSocket, room_id: str, token: str = ""):
-        await websocket.accept()
-        if room_id not in self.active_connections:
-            self.active_connections[room_id] = []
-        self.active_connections[room_id].append((websocket, token))
+    async def connect(self, socket, clinic_id, user_id):
+        await socket.accept()
+        changes = asyncio.Event()
+        self.active_connections.setdefault(clinic_id, {})[socket] = (user_id, asyncio.get_running_loop(), changes)
+        return changes
 
-    def disconnect(self, websocket: WebSocket, room_id: str):
-        if room_id in self.active_connections:
-            self.active_connections[room_id] = [c for c in self.active_connections[room_id] if c[0] is not websocket]
+    def disconnect(self, socket, clinic_id):
+        room = self.active_connections.get(clinic_id, {})
+        room.pop(socket, None)
+        if not room:
+            self.active_connections.pop(clinic_id, None)
 
-    async def broadcast(self, room_id: str, message: dict):
-        """Deliver only to members whose session is still alive; ended ones are disconnected."""
-        for connection, token in list(self.active_connections.get(room_id, [])):
-            if not _chat_member_ok(token, room_id):
-                self.disconnect(connection, room_id)
-                try:
-                    await connection.close(code=1008)
-                except Exception:
-                    pass
-                continue
-            try:
-                await connection.send_json(message)
-            except Exception:
-                pass
+    def notify(self, clinic_id, sender_id, recipient_id):
+        for uid, loop, changes in list(self.active_connections.get(clinic_id, {}).values()):
+            if recipient_id is None or uid in (sender_id, recipient_id):
+                loop.call_soon_threadsafe(changes.set)
 
 
 manager = ConnectionManager()
@@ -91,48 +107,38 @@ async def websocket_chat(websocket: WebSocket, room_id: str, token: str, db: Ses
     except SessionEnded:
         await websocket.close(code=1008)
         return
-    user_id = str(user.id)
-    if user.role != UserRole.SYSTEM_ADMINISTRATOR.value and room_id != f"org_{user.org_id}":
+    if not room_clinic(db, user, room_id):
+        from app.api.permissions import log_denial
+        log_denial(db, user, "pasme.websocket_chat", "clinic membership")
         await websocket.close(code=1008)
         return
-
-    await manager.connect(websocket, room_id, token)
-    last_msg_time = 0
+    uid = user.id
+    clinic_id = room_id[len("clinic_"):]
+    db.rollback()
+    changes = await manager.connect(websocket, clinic_id, uid)
+    incoming = asyncio.create_task(websocket.receive_text())
+    changed = asyncio.create_task(changes.wait())
     try:
         while True:
-            try:
-                data = await asyncio.wait_for(websocket.receive_json(), timeout=CHAT_RECHECK_SECONDS)
-            except asyncio.TimeoutError:
-                if _chat_member_ok(token, room_id):
-                    continue
+            done, _ = await asyncio.wait((incoming, changed), timeout=CHAT_RECHECK_SECONDS,
+                                         return_when=asyncio.FIRST_COMPLETED)
+            if incoming in done:
+                incoming.result()
+                incoming = asyncio.create_task(websocket.receive_text())
+            if _chat_identity(token, room_id) != uid:
                 await websocket.close(code=1008)
                 return
-
-            if not _chat_member_ok(token, room_id):
-                await websocket.close(code=1008)
-                return
-
-            if len(str(data)) > 2048:
-                await websocket.send_json({"error": "Message too large"})
-                continue
-
-            now = time.time()
-            if now - last_msg_time < 1.0:
-                await websocket.send_json({"error": "Rate limit exceeded"})
-                continue
-            last_msg_time = now
-
-            db.refresh(user)
-
-            data["sender_id"] = user_id
-            data["role"] = user.role
-            data["room_id"] = room_id
-
-            await manager.broadcast(room_id, data)
+            if changed in done:
+                changes.clear()
+                await websocket.send_json({"event": "messages_changed"})
+                changed = asyncio.create_task(changes.wait())
     except WebSocketDisconnect:
         pass
     finally:
-        manager.disconnect(websocket, room_id)
+        for task in (incoming, changed):
+            task.cancel()
+        await asyncio.gather(incoming, changed, return_exceptions=True)
+        manager.disconnect(websocket, clinic_id)
 
 
 @router.get("/health")

@@ -623,7 +623,13 @@ def test_encounter_journey_wait_time_preserves_none():
         mock_user.role = "System Administrator"
         mock_user.clinic_id = "DXB-CLINIC-01"
 
-        res = get_encounter_journey(encounter_id=enc_id, db=db, current_user=mock_user)
+        from app.models.clinic import ClinicModel
+        from app.services.dubai_seed_service import ensure_demo_organization
+        owner = ensure_demo_organization(db)
+        if not db.get(ClinicModel, mock_user.clinic_id):
+            db.add(ClinicModel(id=mock_user.clinic_id, org_id=owner.id, name="Synthetic clinic"))
+            db.commit()
+        res = get_encounter_journey(encounter_id=enc_id, clinic_id=mock_user.clinic_id, db=db, current_user=mock_user)
         assert res["wait_time"] is None, f"Expected None for missing wait_time, got {res['wait_time']}"
 
         # Clean up
@@ -944,7 +950,13 @@ def test_report_05_journey_mrn_crosswalk():
         mock_user.role = "System Administrator"
         mock_user.clinic_id = "DXB-CLINIC-01"
 
-        res = get_encounter_journey(encounter_id=enc_id, db=db, current_user=mock_user)
+        from app.models.clinic import ClinicModel
+        from app.services.dubai_seed_service import ensure_demo_organization
+        owner = ensure_demo_organization(db)
+        if not db.get(ClinicModel, mock_user.clinic_id):
+            db.add(ClinicModel(id=mock_user.clinic_id, org_id=owner.id, name="Synthetic clinic"))
+            db.commit()
+        res = get_encounter_journey(encounter_id=enc_id, clinic_id=mock_user.clinic_id, db=db, current_user=mock_user)
         assert res.get("mrn") == "MRN-000001", f"Expected MRN-000001 but got {res.get('mrn')}"
         assert res.get("encounter_id") == enc_id
         assert res.get("patient_id") == "PAT20260001"

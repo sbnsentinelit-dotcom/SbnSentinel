@@ -68,7 +68,7 @@ describe('MS-001 review leftovers', () => {
     });
     const toasts: string[] = [];
     window.addEventListener('show-sentinel-toast', (e: Event) => toasts.push((e as CustomEvent).detail.message));
-    render(<ClinicalLogsView />);
+    render(<ClinicalLogsView canSeed />);
     const button = await screen.findByRole('button', { name: 'Load UAE Clinic Dataset' });
     expect(document.body.textContent).not.toContain('789');
     await act(async () => { fireEvent.click(button); });
@@ -85,7 +85,7 @@ describe('MS-001 review leftovers', () => {
       }
       return url.includes('/patient-flow') ? json({}) : undefined;
     });
-    render(<Provider store={store}><PatientFlowView /></Provider>);
+    render(<Provider store={store}><PatientFlowView grants={new Set(['patients.get_all_uae_patients'])} /></Provider>);
     expect(await screen.findByText('UAE Patient Master Directory (37 Records)')).toBeTruthy();
     expect(screen.getByText('37 Records')).toBeTruthy();
     expect(screen.getByText(/37 UAE Patients \(Master Sheet\)/)).toBeTruthy();

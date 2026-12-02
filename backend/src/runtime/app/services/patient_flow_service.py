@@ -29,7 +29,12 @@ from datetime import date, datetime, timedelta
 from statistics import mean
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
+from sqlalchemy import or_
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
+
+from app.models.clinic import ClinicModel
+from app.models.organization import OrganizationModel
 
 from app.models.encounter import EncounterModel
 from app.models.patient_flow import (
@@ -563,7 +568,7 @@ def snapshot(db: Session, clinic_id: str, period: str = "Today", department: Opt
     stored_rooms = (db.query(ClinicRoomModel).filter(ClinicRoomModel.clinic_id == clinic_id)
                     .order_by(ClinicRoomModel.sort_order, ClinicRoomModel.id).all())
     rooms = room_states(stored_rooms, now_states, room_events, now, policy)
-    handled = {a.suggestion_id for a in db.query(PatientFlowActionModel.suggestion_id)
+    handled = {a.suggestion_id for a in owned_actions(db, clinic_id).with_entities(PatientFlowActionModel.suggestion_id)
                .filter(PatientFlowActionModel.clinic_id == clinic_id,
                        PatientFlowActionModel.suggestion_id.isnot(None)).all()}
     suggestions = compute_suggestions(now_states, now, policy, handled)
@@ -762,8 +767,34 @@ def _receipt(prefix: str, *parts: str) -> str:
     return f"{prefix}-{hashlib.sha256('|'.join(parts).encode()).hexdigest()[:10].upper()}"
 
 
-def _existing_action(db: Session, key: str) -> Optional[PatientFlowActionModel]:
-    return db.query(PatientFlowActionModel).filter(PatientFlowActionModel.idempotency_key == key).first()
+def _clinic_owner(db, clinic_id):
+    return (db.query(OrganizationModel.id).join(ClinicModel, ClinicModel.org_id == OrganizationModel.id)
+            .filter(ClinicModel.id == clinic_id).scalar())
+
+
+def owned_actions(db, clinic_id):
+    action = PatientFlowActionModel
+    return db.query(action).join(ClinicModel, ClinicModel.id == action.clinic_id).filter(
+        action.clinic_id == clinic_id, action.org_id == ClinicModel.org_id)
+
+
+def _saved_action(db, org_id, clinic_id, operation, key, visit_id, suggestion_id=None):
+    action = PatientFlowActionModel
+    identity = (action.action_type == operation) & (action.idempotency_key == key)
+    if suggestion_id:
+        identity = or_(identity, action.suggestion_id == suggestion_id)
+    rows = db.query(action).filter(action.clinic_id == clinic_id, identity,
+                                   or_(action.org_id == org_id, action.org_id.is_(None))).all()
+    if not rows:
+        return None
+    # The request schema accepts only the retry key; operation and target come from the URL.
+    # A suggestion has one final decision, including when two different keys race.
+    if len(rows) == 1:
+        saved = rows[0]
+        if (saved.org_id, saved.action_type, saved.idempotency_key, saved.visit_id, saved.suggestion_id) == (
+                org_id, operation, key, visit_id, suggestion_id):
+            return saved
+    raise PatientFlowError("This request conflicts with a recorded action.")
 
 
 def _action_dict(a: PatientFlowActionModel) -> Dict[str, Any]:
@@ -776,7 +807,15 @@ def _action_dict(a: PatientFlowActionModel) -> Dict[str, Any]:
 def _store_action(db: Session, **fields) -> PatientFlowActionModel:
     action = PatientFlowActionModel(action_id=f"PFA-{uuid.uuid4().hex[:10].upper()}", **fields)
     db.add(action)
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        saved = _saved_action(db, fields["org_id"], fields["clinic_id"], fields["action_type"],
+                              fields["idempotency_key"], fields["visit_id"], fields.get("suggestion_id"))
+        if saved is None:
+            raise
+        return saved
     return action
 
 
@@ -787,19 +826,31 @@ def act_on_suggestion(db: Session, clinic_id: str, suggestion_id: str, decision:
     The suggestion is recalculated first; one action per suggestion."""
     now = now or datetime.utcnow()
     key = idempotency_key or f"suggestion:{suggestion_id}"
-    prior = _existing_action(db, key) or db.query(PatientFlowActionModel).filter(
-        PatientFlowActionModel.clinic_id == clinic_id, PatientFlowActionModel.suggestion_id == suggestion_id).first()
-    if prior:
-        return _action_dict(prior)
+    org_id = _clinic_owner(db, clinic_id)
+    if not org_id or decision not in {"approve", "dismiss"}:
+        raise PatientFlowError("Suggestion unavailable")
+    operation = "DISMISS_SUGGESTION" if decision == "dismiss" else "NOTIFY_PATIENT_DELAY"
+    # Resolve from a saved decision for this exact owned suggestion even after it leaves the queue.
+    recorded_visit = owned_actions(db, clinic_id).filter(PatientFlowActionModel.suggestion_id == suggestion_id).with_entities(
+        PatientFlowActionModel.visit_id).scalar()
+    if recorded_visit:
+        if not visit_exists(db, clinic_id, recorded_visit):
+            raise PatientFlowError("Suggestion target unavailable")
+        saved = _saved_action(db, org_id, clinic_id, operation, key, recorded_visit, suggestion_id)
+        if saved:
+            return _action_dict(saved)
     events = _load_events(db, clinic_id, now - timedelta(days=2))
     states = build_states([e for e in events if e.visit_id], now)
     current = {s["id"]: s for s in compute_suggestions(states, now, policy, set())}
     sug = current.get(suggestion_id)
     if not sug:
         raise PatientFlowError("This suggestion no longer applies to the current queue.")
+    saved = _saved_action(db, org_id, clinic_id, operation, key, sug["visit_id"], suggestion_id)
+    if saved:
+        return _action_dict(saved)
     if decision == "dismiss":
         return _action_dict(_store_action(
-            db, idempotency_key=key, clinic_id=clinic_id, action_type="DISMISS_SUGGESTION",
+            db, org_id=org_id, idempotency_key=key, clinic_id=clinic_id, action_type="DISMISS_SUGGESTION",
             visit_id=sug["visit_id"], suggestion_id=suggestion_id, basis={**sug["basis"], "as_of": iso(now)},
             status="RECORDED", actor=actor))
     st = states.get(sug["visit_id"])
@@ -811,14 +862,19 @@ def act_on_suggestion(db: Session, clinic_id: str, suggestion_id: str, decision:
         message = (f"Dear {sug['patient_name']}, thank you for waiting. {sug['provider']} will see you "
                    f"as soon as possible.")
     if recipient:
-        status, receipt, detail = "SENT", _receipt("MSG", suggestion_id, recipient), None
+        status, receipt, detail = "SENT", _receipt("MSG", org_id, clinic_id, suggestion_id, recipient), None
     else:
         status, receipt, detail = "FAILED", None, "No contact number on file for this patient."
     return _action_dict(_store_action(
-        db, idempotency_key=key, clinic_id=clinic_id, action_type="NOTIFY_PATIENT_DELAY",
+        db, org_id=org_id, idempotency_key=key, clinic_id=clinic_id, action_type="NOTIFY_PATIENT_DELAY",
         visit_id=sug["visit_id"], suggestion_id=suggestion_id, recipient=recipient, message=message,
         basis={**sug["basis"], "as_of": iso(now), "suggestion": sug["text"]}, status=status,
         connector=MESSAGING_CONNECTOR, receipt_ref=receipt, detail=detail, actor=actor))
+
+
+def visit_exists(db, clinic_id, visit_id):
+    return (db.query(EncounterModel.id).filter_by(clinic_id=clinic_id, id=visit_id).first() is not None
+            or db.query(VisitEventModel.id).filter_by(clinic_id=clinic_id, visit_id=visit_id).first() is not None)
 
 
 def call_patient(db: Session, clinic_id: str, visit_id: str, actor: str, idempotency_key: Optional[str] = None,
@@ -827,7 +883,10 @@ def call_patient(db: Session, clinic_id: str, visit_id: str, actor: str, idempot
     attempt and its result."""
     now = now or datetime.utcnow()
     key = idempotency_key or f"call:{visit_id}:{now.strftime('%Y%m%d%H%M')}"
-    prior = _existing_action(db, key)
+    org_id = _clinic_owner(db, clinic_id)
+    if not org_id or not visit_exists(db, clinic_id, visit_id):
+        raise LookupError("Visit not found in this clinic")
+    prior = _saved_action(db, org_id, clinic_id, "CALL_PATIENT", key, visit_id)
     if prior:
         return _action_dict(prior)
     st = visit_state(db, clinic_id, visit_id, now)
@@ -845,17 +904,17 @@ def call_patient(db: Session, clinic_id: str, visit_id: str, actor: str, idempot
     else:
         answered = int(hashlib.sha256(f"{visit_id}|{key}".encode()).hexdigest(), 16) % 10 < 7
         status = "COMPLETED" if answered else "NO_ANSWER"
-        receipt = _receipt("CALL", visit_id, key)
+        receipt = _receipt("CALL", org_id, clinic_id, visit_id, key)
         detail = None if answered else "The patient did not answer."
     return _action_dict(_store_action(
-        db, idempotency_key=key, clinic_id=clinic_id, action_type="CALL_PATIENT", visit_id=visit_id,
+        db, org_id=org_id, idempotency_key=key, clinic_id=clinic_id, action_type="CALL_PATIENT", visit_id=visit_id,
         recipient=recipient, message=f"Call to {name}", basis={"as_of": iso(now)}, status=status,
         connector=TELEPHONY_CONNECTOR, receipt_ref=receipt, detail=detail, actor=actor))
 
 
 def visit_actions(db: Session, clinic_id: str, visit_id: str) -> List[Dict[str, Any]]:
-    rows = (db.query(PatientFlowActionModel)
-            .filter(PatientFlowActionModel.clinic_id == clinic_id, PatientFlowActionModel.visit_id == visit_id)
+    rows = (owned_actions(db, clinic_id)
+            .filter(PatientFlowActionModel.visit_id == visit_id)
             .order_by(PatientFlowActionModel.created_at.desc()).all())
     return [_action_dict(a) for a in rows]
 

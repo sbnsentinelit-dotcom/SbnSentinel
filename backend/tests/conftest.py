@@ -12,9 +12,9 @@ import pytest
 _test_db_dir = tempfile.mkdtemp(prefix="sentinel-tests-")
 _test_db_path = os.path.join(_test_db_dir, "test.db").replace("\\", "/")
 os.environ.pop("DATABASE_URL", None)
-os.environ["SQLALCHEMY_DATABASE_URL"] = (
-    os.environ.get("SENTINEL_TEST_DATABASE_URL") or f"sqlite:///{_test_db_path}"
-)
+test_url = os.environ.get("SENTINEL_TEST_DATABASE_URL") or f"sqlite:///{_test_db_path}"
+os.environ["SENTINEL_TEST_DATABASE_URL"] = test_url
+os.environ["SQLALCHEMY_DATABASE_URL"] = test_url
 atexit.register(shutil.rmtree, _test_db_dir, ignore_errors=True)
 
 # Import the database module before any test module imports a model. Its startup then creates

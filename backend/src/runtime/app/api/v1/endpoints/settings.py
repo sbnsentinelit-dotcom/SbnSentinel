@@ -1,11 +1,14 @@
+from app.core.authorization_errors import AuthorizationRefusal
 from datetime import datetime, timedelta
-from typing import List, Dict, Any, Optional
-from fastapi import APIRouter, Depends, HTTPException
+from typing import List, Dict, Any, Optional, Union
+from app.api.permissions import PermissionRouter
+from fastapi import Depends, HTTPException, Request
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 from app.db.database import get_db
 from app.models.settings import SettingsModel
 from app.models.user import User, UserRole, ROLE_LABELS, canonical_role
+from app.api.finance_access import refuse
 from app.api.deps import get_current_user, RoleChecker
 from app.schemas.settings import SettingsUpdate, SettingsResponse
 from app.core.email import send_email
@@ -16,10 +19,10 @@ from app.core.access import (OPERATIONS_ROLES, SETTINGS_WRITERS, USER_ADMINS, CL
                              require_clinic, require_org, role_of, target_org, user_for)
 from app.services import session_service
 
-router = APIRouter()
+router = PermissionRouter()
 
 SETTINGS_READ_ROLES = OPERATIONS_ROLES + [UserRole.READ_ONLY_AUDITOR.value]
-_SETTING_FIELDS = tuple(SettingsUpdate.model_fields.keys())
+_SETTING_FIELDS = tuple(k for k in SettingsUpdate.model_fields if k not in {"payment_card", "active_plan"})
 
 
 # ---------------------------------------------------------------------------------------------------
@@ -31,13 +34,13 @@ def _owner(db: Session, user: User, org_id: Optional[str], clinic_id: Optional[s
     if role_of(user) in CLINIC_BOUND:
         own = require_clinic(user, db)
         if clinic_id and clinic_id != own:
-            raise HTTPException(status_code=403, detail="Cross-scope access denied")
+            raise AuthorizationRefusal(status_code=403, detail="Cross-scope access denied")
         return require_org(user), own
     org = target_org(user, org_id)
     if clinic_id:
         clinic = clinic_for(db, user, clinic_id)
         if clinic.org_id != org:
-            raise HTTPException(status_code=403, detail="Cross-scope access denied")
+            raise AuthorizationRefusal(status_code=403, detail="Cross-scope access denied")
         return org, clinic.id
     return org, None
 
@@ -82,28 +85,37 @@ def _response(row: SettingsModel) -> SettingsModel:
     return row
 
 
-@router.get("", response_model=SettingsResponse, dependencies=[Depends(RoleChecker(SETTINGS_READ_ROLES))])
+class DisplaySettings(BaseModel):
+    practice_name: Optional[str] = None
+    theme_mode: Optional[str] = None
+    timezone: Optional[str] = None
+    language: Optional[str] = None
+
+
+@router.get("", response_model=Union[SettingsResponse, DisplaySettings], dependencies=[Depends(RoleChecker(SETTINGS_READ_ROLES))])
 def get_settings(org_id: Optional[str] = None, clinic_id: Optional[str] = None, db: Session = Depends(get_db),
                  current_user: User = Depends(get_current_user)):
     """The configuration of the caller's organization (or clinic, for clinic roles or with clinic_id)."""
     owner_org, owner_clinic = _owner(db, current_user, org_id, clinic_id)
+    if current_user.role not in SETTINGS_WRITERS:
+        row = _row(db, owner_org, owner_clinic, create=False) or _row(db, owner_org, None, create=False)
+        return DisplaySettings(**{field: getattr(row, field, None) for field in DisplaySettings.model_fields})
     return _response(_row(db, owner_org, owner_clinic, create=True))
 
 
 @router.post("", response_model=SettingsResponse, dependencies=[Depends(RoleChecker(SETTINGS_WRITERS))])
-def update_settings(payload: SettingsUpdate, org_id: Optional[str] = None, clinic_id: Optional[str] = None,
+def update_settings(payload: SettingsUpdate, request: Request, org_id: Optional[str] = None, clinic_id: Optional[str] = None,
                     db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
     """Update the configuration of the caller's organization or clinic; the change is audited."""
+    if {"active_plan", "payment_card"} & payload.model_fields_set:
+        refuse(request, db, current_user, target_type="billing_settings")
     owner_org, owner_clinic = _owner(db, current_user, org_id, clinic_id)
     row = _row(db, owner_org, owner_clinic, create=True)
     update_data = payload.model_dump(exclude_unset=True)
     before = {k: getattr(row, k) for k in update_data}
     for key, value in update_data.items():
         setattr(row, key, value)
-    diff = changed_fields(before, {k: getattr(row, k) for k in update_data},
-                          [k for k in update_data if k != "payment_card"])
-    if "payment_card" in update_data and before.get("payment_card") != row.payment_card:
-        diff = "; ".join(x for x in (diff, "payment_card changed") if x)
+    diff = changed_fields(before, {k: getattr(row, k) for k in update_data}, update_data)
     if diff:
         record(db, current_user, "SETTINGS_UPDATED", "Configuration", org_id=owner_org, clinic_id=owner_clinic,
                target_type="clinic_settings" if owner_clinic else "organization_settings", target_id=row.id, detail=diff)
@@ -165,7 +177,7 @@ def _clinic_for_role(db: Session, actor: User, role: str, org: str, clinic_id: O
     if role_of(actor) == UserRole.CLINIC_ADMINISTRATOR.value:
         own = require_clinic(actor, db)
         if clinic_id and clinic_id != own:
-            raise HTTPException(status_code=403, detail="You can only assign users to your own clinic")
+            raise AuthorizationRefusal(status_code=403, detail="You can only assign users to your own clinic")
         return own
     from app.models.clinic import ClinicModel
     if not clinic_id:
@@ -175,7 +187,7 @@ def _clinic_for_role(db: Session, actor: User, role: str, org: str, clinic_id: O
         return clinics[0].id
     clinic = clinic_for(db, actor, clinic_id)
     if clinic.org_id != org:
-        raise HTTPException(status_code=403, detail="Cross-scope access denied")
+        raise AuthorizationRefusal(status_code=403, detail="Cross-scope access denied")
     if clinic.status != "Active":
         raise HTTPException(status_code=409, detail="The clinic is inactive")
     return clinic.id
@@ -270,7 +282,7 @@ def update_team_member(user_id: int, payload: MemberUpdate, db: Session = Depend
     before = {"full_name": target.full_name, "role": canonical_role(target.role), "clinic_id": target.clinic_id}
     if "role" in data or "clinic_id" in data:
         if target.id == current_user.id:
-            raise HTTPException(status_code=403, detail="You cannot change your own role or clinic")
+            raise AuthorizationRefusal(status_code=403, detail="You cannot change your own role or clinic")
         role = canonical_role(data.get("role") or target.role)
         if role != UserRole.UNASSIGNED.value:
             check_assignable(current_user, role)
@@ -324,9 +336,9 @@ def revoke_team_member(user_id: int, db: Session = Depends(get_db), current_user
     """Revoke access for a team member: the account is deactivated and its sessions end."""
     user = user_for(db, current_user, user_id)
     if is_platform(user):
-        raise HTTPException(status_code=403, detail="Cannot revoke super admin")
+        raise AuthorizationRefusal(status_code=403, detail="Cannot revoke super admin")
     if user.id == current_user.id:
-        raise HTTPException(status_code=403, detail="You cannot revoke your own access")
+        raise AuthorizationRefusal(status_code=403, detail="You cannot revoke your own access")
     user.is_active = False
     user.token_invalid_before = datetime.utcnow()
     user.updated_at = datetime.utcnow()
@@ -379,7 +391,7 @@ def get_integrations(db: Session = Depends(get_db), current_user: User = Depends
 @router.post("/integrations/{integration_id}/toggle", dependencies=[Depends(RoleChecker([UserRole.SYSTEM_ADMINISTRATOR.value, UserRole.ORGANIZATION_ADMINISTRATOR.value]))])
 def toggle_integration(integration_id: str, db: Session = Depends(get_db)):
     """Toggle the connected status of an integration. Removed per F-20 (No shadow state allowed)."""
-    raise HTTPException(status_code=403, detail="Integrations cannot be manually toggled. They are governed by actual connector state.")
+    raise AuthorizationRefusal(status_code=403, detail="Integrations cannot be manually toggled. They are governed by actual connector state.")
 
 
 @router.post("/send-sms-reminder")

@@ -1,9 +1,11 @@
 """MS-001 Notification Center: the signals in the caller's scope as an inbox, with a read mark per
 user. Two users see the same alert; when one marks it read, only that user's status changes."""
+from app.core.authorization_errors import AuthorizationRefusal, scoped_lookup_error
 from datetime import datetime
 from typing import Optional
 
-from fastapi import APIRouter, Depends, HTTPException
+from app.api.permissions import PermissionRouter
+from fastapi import Depends, HTTPException
 from pydantic import BaseModel, Field
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -15,7 +17,7 @@ from app.models.identity import NotificationReadModel, UserNotificationPreferenc
 from app.models.signal import SignalModel
 from app.models.user import User
 
-router = APIRouter()
+router = PermissionRouter()
 
 
 def _scoped(db: Session, user: User):
@@ -23,7 +25,7 @@ def _scoped(db: Session, user: User):
     Unassigned after a role removal) has no inbox at all, rather than falling back to its organization."""
     from app.core.access import ORG_WIDE, PLATFORM
     if role_of(user) not in PLATFORM | ORG_WIDE | CLINIC_BOUND:
-        raise HTTPException(status_code=403, detail="You don't have permission to do this.")
+        raise AuthorizationRefusal(status_code=403, detail="You don't have permission to do this.")
     q = db.query(SignalModel)
     if is_platform(user):
         return q
@@ -36,7 +38,7 @@ def _scoped(db: Session, user: User):
 def _signal(db: Session, user: User, signal_id: str) -> SignalModel:
     s = _scoped(db, user).filter(SignalModel.id == signal_id).first()
     if s is None:
-        raise HTTPException(status_code=404, detail="Notification not found")
+        raise scoped_lookup_error(db, SignalModel.id, signal_id)
     return s
 
 
@@ -66,7 +68,7 @@ def inbox(status: str = "all", risk_level: Optional[str] = None, type: Optional[
     return {
         "unread_count": total_unread,
         "items": [{
-            "id": s.id, "source": s.source, "type": s.type, "message": s.message, "risk_level": s.risk_level,
+            "id": s.id, "source": s.source, "type": s.type, "message": (s.type if current_user.role == "Read-Only Auditor" else s.message), "risk_level": s.risk_level,
             "timestamp": _iso(s.timestamp), "clinic_id": s.clinic_id,
             "read": s.id in reads, "read_at": _iso(reads.get(s.id)),
         } for s in rows],

@@ -1,10 +1,10 @@
+from matrix_accounts import assigned_user
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy.orm import Session
 
 from app.models.connector import ConnectorModel
 from app.api.deps import get_current_user
-from app.models.user import User
 from app.main import app
 from app.db.database import SessionLocal
 
@@ -34,7 +34,7 @@ def client():
 
 
 def mock_get_current_user():
-    return User(id=1, email="admin@sbnsentinel.com", role="system_administrator", is_active=True)
+    return assigned_user()
 
 
 @pytest.fixture

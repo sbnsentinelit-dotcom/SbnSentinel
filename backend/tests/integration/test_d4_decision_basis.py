@@ -1,3 +1,4 @@
+from matrix_accounts import assigned_user
 import pytest
 import uuid
 from datetime import datetime
@@ -92,12 +93,8 @@ def test_decision_basis_d4_authoritative_path(setup_db):
     # 3. Request Decision Basis via Endpoint Implementation
     from app.api.v1.endpoints.decision_basis import get_decision_basis
 
-    class MockUser:
-        id = "test"
-        roles = ["System Administrator"]
-
     try:
-        data = get_decision_basis(signal_id=signal_id, db=db, current_user=MockUser())
+        data = get_decision_basis(signal_id=signal_id, db=db, current_user=assigned_user())
     except Exception as e:
         pytest.fail(f"get_decision_basis raised an exception: {e}")
 
@@ -161,11 +158,7 @@ def test_decision_basis_d4_conflicting_evaluations_unavailable(setup_db):
 
     from app.api.v1.endpoints.decision_basis import get_decision_basis
 
-    class MockUser:
-        id = "test"
-        roles = ["System Administrator"]
-
-    data = get_decision_basis(signal_id=signal_id, db=db, current_user=MockUser())
+    data = get_decision_basis(signal_id=signal_id, db=db, current_user=assigned_user())
 
     assert data["technical_state"] == "unavailable"
 
@@ -221,11 +214,7 @@ def test_d4_pipeline_event_to_decision_basis_true_integration(setup_db):
     # 3. GET /api/v1/decision-basis/{sig.id} (Grouped bases, multiple policies evaluated)
     client = TestClient(app)
 
-    class MockUserLocal:
-        id = "test_admin"
-        role = "System Administrator"
-
-    app.dependency_overrides[get_current_user] = lambda: MockUserLocal()
+    app.dependency_overrides[get_current_user] = lambda: assigned_user()
     try:
         response = client.get(f"/api/v1/decision-basis/{sig.id}")
         assert response.status_code == 200, response.text
@@ -378,13 +367,7 @@ def test_d4_missing_sufficiency_fail_closed(setup_db):
 
     client = TestClient(app)
 
-    class MockAdmin:
-        org_id = "SYSTEM_GLOBAL"
-        clinic_id = None
-        id = "admin"
-        role = "System Administrator"
-
-    app.dependency_overrides[get_current_user] = lambda: MockAdmin()
+    app.dependency_overrides[get_current_user] = lambda: assigned_user()
     try:
         response = client.get(f"/api/v1/decision-basis/{sig_id}")
         assert response.status_code == 200
@@ -476,11 +459,7 @@ def test_d4_pipeline_real_evidence_conflict_exact_refs(setup_db):
     # Prove D4 GET /api/v1/decision-basis/{sig.id} reflects the exact conflict IDs
     client = TestClient(app)
 
-    class MockUser:
-        id = "test_user"
-        role = "System Administrator"
-
-    app.dependency_overrides[get_current_user] = lambda: MockUser()
+    app.dependency_overrides[get_current_user] = lambda: assigned_user()
     try:
         resp = client.get(f"/api/v1/decision-basis/{event.id}")
         assert resp.status_code == 200

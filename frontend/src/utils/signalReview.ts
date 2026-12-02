@@ -1,4 +1,4 @@
-import { fetchWithAuth } from './fetchWithAuth';
+import { ApiError, fetchWithAuth } from './fetchWithAuth';
 
 const BACKEND = process.env.NEXT_PUBLIC_BACKEND_URL || '';
 
@@ -10,7 +10,13 @@ export async function recordSignalReview(signalId: string, action: 'acknowledge'
     });
     return res.ok;
   } catch (e) {
-    console.error(`Failed to ${action} signal`, e);
+    if (e instanceof ApiError && e.status === 403) {
+      window.dispatchEvent(new CustomEvent('show-sentinel-toast', {
+        detail: { type: 'warning', message: `Access denied. You do not have permission to ${action} this signal.` },
+      }));
+    } else {
+      console.error(`Failed to ${action} signal`, e);
+    }
     return false;
   }
 }

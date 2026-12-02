@@ -9,12 +9,21 @@ import {
 import { createPortal } from 'react-dom';
 
 interface SettingsViewProps {
+  billingView?: boolean;
+  billingManage?: boolean;
+  financeOrg?: string;
+  onBillingPlan?: (plan: string) => void;
   onSaveSettings?: (data: any) => void;
   activeMenuProp?: string;
+  canCreateClinic?: boolean;
+  canChangeClinicStatus?: boolean;
+  actorId?: string;
+  canPerform?: (operation: string) => boolean;
+  canOpenTab?: (tab: string) => boolean;
   onTabChange?: (tabKey: string) => void;
 }
 
-export const SettingsView: React.FC<SettingsViewProps> = ({ onSaveSettings, activeMenuProp = 'general', onTabChange }) => {
+export const SettingsView: React.FC<SettingsViewProps> = ({ actorId, canPerform, canCreateClinic, canChangeClinicStatus, canOpenTab, onSaveSettings, activeMenuProp = 'general', onTabChange, billingView = false, billingManage = false, financeOrg = '', onBillingPlan }) => {
   const [localActiveMenu, setLocalActiveMenu] = useState(activeMenuProp);
   const [toast, setToast] = useState<{ message: string; type: 'success' | 'error' } | null>(null);
   const [mounted, setMounted] = useState(false);
@@ -121,18 +130,20 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onSaveSettings, acti
 
   // Billing States
   const [regionCurrency, setRegionCurrency] = useState('USD');
-  const [activePlan, setActivePlan] = useState('professional'); // starter, professional, enterprise
-  const [paymentCard, setPaymentCard] = useState('Visa ending in 4242');
+  const [activePlan, setActivePlan] = useState('');
+  const [paymentCard, setPaymentCard] = useState('');
   const [showPaymentModal, setShowPaymentModal] = useState(false);
   const [isProcessingPayment, setIsProcessingPayment] = useState(false);
   const [newCardNumber, setNewCardNumber] = useState('');
   const [isUpdatingCard, setIsUpdatingCard] = useState(false);
   const [pendingPlan, setPendingPlan] = useState<string | null>(null);
-  const [invoices, setInvoices] = useState([
-    { id: 'INV-4019', date: 'Jun 15, 2026', amount: 199.00, status: 'Paid' },
-    { id: 'INV-3982', date: 'May 15, 2026', amount: 199.00, status: 'Paid' },
-    { id: 'INV-3829', date: 'Apr 15, 2026', amount: 199.00, status: 'Paid' }
-  ]);
+  type BillingPlan = { id: string; name: string; price: string; desc: string };
+  const [plans, setPlans] = useState<BillingPlan[]>([]);
+  const [invoices, setInvoices] = useState<{id: string; date: string | null; amount: number; currency: string; status: string}[]>([]);
+  const [billingError, setBillingError] = useState('');
+  const [billingLoading, setBillingLoading] = useState(true);
+  const billingRequest = useRef(0);
+  const billingQuery = financeOrg ? '?org_id=' + encodeURIComponent(financeOrg) : '';
 
   // Compliance & Audits States
   const [auditLogs, setAuditLogs] = useState<any[]>([]);
@@ -196,7 +207,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onSaveSettings, acti
       const roles = await rolesRes.json();
       setAssignableRoles(roles);
       if (roles.length && !roles.some((r: any) => r.role === inviteRole)) setInviteRole(roles[roles.length - 1].role);
-    } catch { /* the role list follows the caller's permissions */ }
+    } catch { setAssignableRoles([]); }
     fetchClinics();
   };
 
@@ -292,8 +303,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onSaveSettings, acti
           setAutoOutreach(data.auto_outreach ?? true);
           setValidationThreshold(data.validation_threshold || '85% (Recommended)');
           setAiModel(data.ai_model || 'gpt-4o');
-          setActivePlan(data.active_plan || 'professional');
-          setPaymentCard(data.payment_card || 'Visa ending in 4242');
           if (data.currency) setRegionCurrency(data.currency);
         }
       } catch (err) {
@@ -350,9 +359,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onSaveSettings, acti
           scheduling_aggressiveness: schedulingAggressiveness,
           auto_outreach: autoOutreach,
           validation_threshold: ValidationThreshold,
-          ai_model: aiModel,
-          active_plan: activePlan,
-          payment_card: paymentCard
+          ai_model: aiModel
         })
       });
 
@@ -360,7 +367,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onSaveSettings, acti
         showToast('Settings saved.');
         onSaveSettings?.({
           practiceName,
-          activePlan,
           themeMode,
           aiModel
         });
@@ -460,74 +466,94 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onSaveSettings, acti
     }
   };
 
-  // Handle Invoice Download Simulate
-  const handleDownloadInvoice = (invId: string) => {
-    const csvContent = `Invoice ID,Date,Amount,Status\n${invId},${new Date().toLocaleDateString()},199.00,Paid`;
-    const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
-    const link = document.createElement("a");
-    const url = URL.createObjectURL(blob);
-    link.setAttribute("href", url);
-    link.setAttribute("download", `Invoice_${invId}.csv`);
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
-    showToast(`Downloading receipt for ${invId}...`);
+  const handleDownloadInvoice = async (id: string) => {
+    try {
+      const res = await fetchWithAuth('/api/v1/billing/invoices/' + encodeURIComponent(id) + '/download' + billingQuery);
+      const url = URL.createObjectURL(await res.blob());
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = id + '.pdf';
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch {
+      showToast('Invoice download failed.', 'error');
+    }
   };
 
-  // Fetch Authoritative Billing Information from Backend
   const fetchBillingData = async () => {
+    const version = ++billingRequest.current;
+    setBillingLoading(true);
+    setBillingError('');
     try {
-      const subRes = await fetchWithAuth('/api/v1/billing/subscription');
-      if (subRes && subRes.ok) {
-        const subData = await subRes.json();
-        if (subData.plan_id) setActivePlan(subData.plan_id);
-        if (subData.payment_card) setPaymentCard(subData.payment_card);
-      }
-      const invRes = await fetchWithAuth('/api/v1/billing/invoices');
-      if (invRes && invRes.ok) {
-        const invData = await invRes.json();
-        if (Array.isArray(invData) && invData.length > 0) {
-          setInvoices(invData);
-        }
-      }
-    } catch (e) {
-      console.error("Failed to fetch billing data:", e);
+      const [sub, rows] = await Promise.all(['/subscription', '/invoices'].map(async path => {
+        const response = await fetchWithAuth('/api/v1/billing' + path + billingQuery);
+        return response.json();
+      }));
+      if (version !== billingRequest.current) return;
+      setInvoices(rows);
+      setPlans(sub.plans);
+      setActivePlan(sub.plan_id || '');
+      setPaymentCard(sub.payment_card || '');
+      onBillingPlan?.(sub.plan_id || '');
+    } catch {
+      if (version !== billingRequest.current) return;
+      setInvoices([]);
+      setPlans([]);
+      setActivePlan('');
+      setPaymentCard('');
+      setBillingError('Billing information could not be loaded.');
+    } finally {
+      if (version === billingRequest.current) setBillingLoading(false);
     }
   };
 
   useEffect(() => {
-    if (localActiveMenu === 'billing' || localActiveMenu === 'settings-billing') {
-      fetchBillingData();
-    }
-  }, [localActiveMenu]);
+    if (billingView && (localActiveMenu === 'billing' || localActiveMenu === 'settings-billing')) fetchBillingData();
+    return () => { billingRequest.current++; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [localActiveMenu, billingView, billingQuery]);
 
-  const handleSubscribe = async (plan: any) => {
-    if (activePlan === plan.id) {
-      showToast(`Already on ${plan.name} plan`);
-      return;
-    }
-    
+  const handleSubscribe = async (plan: BillingPlan) => {
+    if (!billingManage || activePlan === plan.id || isProcessingPayment) return;
     setIsProcessingPayment(true);
-    showToast(`Activating ${plan.name} in clinic database...`);
+    let checkoutOpen = false;
     try {
-      const res = await fetchWithAuth('/api/v1/billing/select-plan', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ plan_id: plan.id })
+      const response = await fetchWithAuth('/api/v1/billing/select-plan' + billingQuery, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({plan_id: plan.id})
       });
-      if (res && res.ok) {
-        const data = await res.json();
-        setActivePlan(plan.id);
-        showToast(`✔ Successfully activated ${plan.name}!`);
+      const order = await response.json();
+      if (order.status === 'Active') {
         await fetchBillingData();
+        showToast('Plan activated.');
         return;
       }
-    } catch (err) {
-      console.error("Error activating plan:", err);
-      setActivePlan(plan.id);
-      showToast(`✔ Switched to ${plan.name}`);
+      await fetchBillingData();
+      const Checkout = (window as any).Razorpay;
+      if (!Checkout) throw new Error('Payment checkout is unavailable. The invoice is pending.');
+      const checkout = new Checkout({
+        key: order.key_id, amount: order.amount, currency: order.currency, order_id: order.order_id,
+        name: 'Sentinel', description: plan.name,
+        handler: async (payment: Record<string, string>) => {
+          try {
+            const confirmation = await fetchWithAuth('/api/v1/billing/verify-payment' + billingQuery, {
+              method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payment)
+            });
+            const result = await confirmation.json();
+            showToast(result.status === 'Paid' ? 'Payment confirmed.' : 'Payment confirmation pending.');
+          } catch {
+            showToast('Payment confirmation is unavailable. Check invoice history.', 'error');
+          } finally { await fetchBillingData(); setIsProcessingPayment(false); }
+        },
+        modal: { ondismiss: () => setIsProcessingPayment(false) }
+      });
+      checkout.open();
+      checkoutOpen = true;
+      return;
+    } catch (error) {
+      showToast(error instanceof Error ? error.message : 'Plan change failed.', 'error');
     } finally {
-      setIsProcessingPayment(false);
+      // An open checkout owns the processing flag until confirmation or dismissal.
+      if (!checkoutOpen) setIsProcessingPayment(false);
     }
   };
 
@@ -538,10 +564,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onSaveSettings, acti
     }
     setIsUpdatingCard(true);
     try {
-      const res = await fetchWithAuth('/api/v1/billing/update-card', {
+      const res = await fetchWithAuth('/api/v1/billing/update-card' + billingQuery, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ card_number: newCardNumber })
+        body: JSON.stringify({ card_number: newCardNumber.replace(/\s/g, '').slice(-4) })
       });
       if (res && res.ok) {
         const data = await res.json();
@@ -570,12 +596,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onSaveSettings, acti
                 <h3 className="text-xl font-bold text-white mb-1">Clinics & Facilities</h3>
                 <p className="text-sm text-white/50">Manage your organization's physical clinic locations.</p>
               </div>
-              <button 
+              {canCreateClinic && <button
                 onClick={() => setShowAddClinicModal(true)}
                 className="bg-[#2563EB] hover:bg-[#1D4ED8] text-white px-5 py-2.5 rounded-[12px] text-sm font-bold transition-colors flex items-center gap-2"
               >
                 <Plus className="w-4 h-4" /> Add Clinic
-              </button>
+              </button>}
             </div>
 
             <div className="bg-white/5 border border-white/10 rounded-[24px] overflow-x-auto">
@@ -614,9 +640,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onSaveSettings, acti
                       </td>
                       <td className="py-4 px-6 text-right whitespace-nowrap">
                         <button onClick={() => openEditClinic(clinic)} className="text-[11px] font-bold text-[#2563EB] hover:text-white transition-colors bg-[#2563EB]/10 px-3 py-1.5 rounded-lg">Edit</button>
-                        <button onClick={() => handleClinicStatus(clinic)} className="ml-2 text-[11px] font-bold text-white/70 hover:text-white transition-colors bg-white/10 px-3 py-1.5 rounded-lg">
+                        {canChangeClinicStatus && <button onClick={() => handleClinicStatus(clinic)} className="ml-2 text-[11px] font-bold text-white/70 hover:text-white transition-colors bg-white/10 px-3 py-1.5 rounded-lg">
                           {clinic.status === 'Active' ? 'Deactivate' : 'Activate'}
-                        </button>
+                        </button>}
                       </td>
                     </tr>
                   ))}
@@ -669,12 +695,14 @@ document.body
           </h2>
           <p className="text-sm text-white/70 font-medium">Manage your system configurations and preferences.</p>
         </div>
-        <button 
+        {(localActiveMenu === 'notifications' || canOpenTab?.('settings-general')) && (localActiveMenu !== 'billing' || billingManage) && <button
+          disabled={localActiveMenu === 'billing'}
+          title={localActiveMenu === 'billing' ? 'Plan and card changes are saved by their own controls.' : undefined}
           onClick={handleSaveChanges}
           className="flex items-center justify-center gap-2 bg-white/10 border border-white/20 hover:bg-white/15 text-white font-bold text-xs px-6 py-3 rounded-[14px] transition-all active:scale-95 cursor-pointer w-full md:w-auto"
         >
           <Save className="w-4 h-4" /> Save Changes
-        </button>
+        </button>}
       </div>
 
       <div className="w-full space-y-4">
@@ -688,7 +716,7 @@ document.body
             { id: 'notifications', label: 'Notifications', icon: Bell },
             { id: 'security', label: 'Security & Compliance', icon: Shield },
             { id: 'billing', label: 'Billing & Plans', icon: CreditCard },
-          ].map((tab) => {
+          ].filter(tab => (!canOpenTab || canOpenTab('settings-' + tab.id)) && (tab.id !== 'billing' || billingView)).map((tab) => {
             const Icon = tab.icon;
             const isActive = localActiveMenu === tab.id || (tab.id === 'clinics' && localActiveMenu === 'settings-clinics');
             return (
@@ -846,6 +874,7 @@ document.body
                     <p className="text-sm text-white/70 font-medium">Manage clinical staff members, physicians, and billing agents access permissions.</p>
                   </div>
                   <button 
+                    disabled={!assignableRoles.length || !canPerform?.('settings.invite_team_member')}
                     onClick={() => setShowInviteModal(true)}
                     className="flex items-center gap-1.5 bg-[var(--color-surface-raised)] hover:bg-[var(--color-surface)] text-white font-bold text-xs px-4 py-2.5 rounded-[10px] transition-transform active:scale-95 cursor-pointer"
                   >
@@ -900,7 +929,8 @@ document.body
                           </td>
                           <td className="py-3.5 px-4 text-right">
                             <div className="flex flex-wrap items-center justify-end gap-2">
-                            {assignableRoles.length > 0 && (
+                            {(member.role === 'Unassigned' || assignableRoles.some(r => r.role === member.role)) && <>
+                            {member.id !== actorId && canPerform?.('settings.update_team_member') && (
                               <select
                                 aria-label={`Role of ${member.name}`}
                                 value={member.role}
@@ -926,7 +956,7 @@ document.body
                                 <option value="Unassigned" className="bg-[var(--color-surface)]">Remove role</option>
                               </select>
                             )}
-                            <button
+                            {canPerform?.(member.status === 'Pending' ? 'settings.resend_invitation' : 'settings.admin_reset_password') && <button
                               onClick={async () => {
                                 const pending = member.status === 'Pending';
                                 try {
@@ -942,8 +972,8 @@ document.body
                               className="text-[10px] font-bold text-[#60A5FA] hover:text-white transition-colors cursor-pointer"
                             >
                               {member.status === 'Pending' ? 'Resend Invite' : 'Send Reset Link'}
-                            </button>
-                            <button
+                            </button>}
+                            {member.id !== actorId && member.status !== 'Inactive' && canPerform?.('settings.revoke_team_member') && <button
                               onClick={async () => {
                                 try {
                                   await fetchWithAuth(`${process.env.NEXT_PUBLIC_BACKEND_URL}/api/v1/settings/team/${member.id}`, { method: 'DELETE' });
@@ -956,7 +986,8 @@ document.body
                               className="text-[10px] font-bold text-rose-500 hover:text-rose-700 transition-colors cursor-pointer"
                             >
                               Revoke Access
-                            </button>
+                            </button>}
+                            </>}
                             </div>
                           </td>
                         </tr>
@@ -1464,13 +1495,13 @@ document.body
            )}
 
            {/* 6. BILLING & PLANS */}
-           {localActiveMenu === 'billing' && (
+           {billingView && localActiveMenu === 'billing' && (
              <div className="space-y-8 animate-in fade-in">
                 <div>
                    <h3 className="text-xl font-bold text-white mb-2 flex items-center gap-2">
                      <CreditCard className="w-5 h-5 text-[#2563EB]" /> Billing & Plans
                    </h3>
-                   <p className="text-sm text-white/70 font-medium">Select pricing packages, configure primary Stripe card, and read past transaction receipts.</p>
+                   <p className="text-sm text-white/70 font-medium">Select pricing packages, manage the billing card reference, and read past transaction receipts.</p>
                 </div>
                 
                 <div className="h-px w-full bg-white/10"></div>
@@ -1479,16 +1510,9 @@ document.body
                 <div>
                   <h4 className="text-[10px] font-extrabold text-white/50 uppercase tracking-wider mb-4">Choose Sentinel Package</h4>
                   <div className="grid grid-cols-3 gap-4">
-                    {[
-                      { id: 'starter', name: 'Sentinel Starter', price: '$0', desc: 'Basic patient logs tracking.' },
-                      { id: 'professional', name: 'Sentinel Pro', price: '$199/mo', desc: 'Complete revenue logs, outbound dialer.' },
-                      { id: 'enterprise', name: 'Sentinel Enterprise', price: '$499/mo', desc: 'Unlimited attending staff, multi-tenant EHR sync.' }
-                    ].map(plan => (
+                    {plans.map(plan => (
                       <div 
                         key={plan.id}
-                        onClick={() => {
-                          handleSubscribe(plan);
-                        }}
                         className={`p-5 rounded-[20px] border cursor-pointer transition-all flex flex-col justify-between premium-shadow ${
                           activePlan === plan.id 
                             ? 'border-emerald-500/80 bg-emerald-500/10 ring-2 ring-emerald-500/30' 
@@ -1502,8 +1526,10 @@ document.body
                           </div>
                           <p className="text-2xl font-extrabold text-white mb-2">{plan.price}</p>
                           <p className="text-[11px] text-white/70 leading-relaxed mb-4">{plan.desc}</p>
-                          <button
+                          {billingManage && <button
                             type="button"
+                            disabled={!billingManage || isProcessingPayment || activePlan === plan.id}
+                            onClick={() => handleSubscribe(plan)}
                             className={`w-full py-2 rounded-[10px] text-xs font-bold transition-all ${
                               activePlan === plan.id
                                 ? 'bg-emerald-600/30 text-emerald-300 border border-emerald-500/40 cursor-default'
@@ -1511,7 +1537,7 @@ document.body
                             }`}
                           >
                             {activePlan === plan.id ? '✔ Current Active Plan' : 'Select Plan'}
-                          </button>
+                          </button>}
                         </div>
                       </div>
                     ))}
@@ -1527,21 +1553,22 @@ document.body
                       <CreditCard className="w-5 h-5" />
                     </div>
                     <div>
-                      <p className="text-xs font-bold text-white">{paymentCard}</p>
-                      <p className="text-[9px] text-white/50 font-bold uppercase">Expires 12/28 • Primary Card</p>
+                      <p className="text-xs font-bold text-white">{paymentCard || 'No billing card on file'}</p>
+                      <p className="text-[9px] text-white/50 font-bold uppercase">Billing card reference</p>
                     </div>
                   </div>
 
-                  <button 
+                  {billingManage && <button
+                    disabled={billingLoading}
                     onClick={() => { setPendingPlan(null); setShowPaymentModal(true); }}
                     className="text-xs font-bold text-emerald-400 hover:text-emerald-300 hover:underline cursor-pointer"
                   >
                     Edit Card
-                  </button>
+                  </button>}
                 </div>
 
                 {/* Edit Payment Card Modal */}
-                {showPaymentModal && (
+                {billingManage && showPaymentModal && (
                   <div className="fixed inset-0 bg-black/60 backdrop-blur-sm z-50 flex items-center justify-center p-4 animate-in fade-in">
                     <div className="bg-[#1e0a38] border border-white/15 rounded-[24px] p-6 max-w-md w-full shadow-2xl space-y-5">
                       <div className="flex justify-between items-center">
@@ -1555,10 +1582,10 @@ document.body
 
                       <div className="space-y-3">
                         <div>
-                          <label className="block text-xs font-bold text-white/70 mb-1">Card Number</label>
+                          <label className="block text-xs font-bold text-white/70 mb-1">Card reference (last four digits)</label>
                           <input
                             type="text"
-                            placeholder="4242 4242 4242 4242"
+                            placeholder="Last four digits" maxLength={4} inputMode="numeric"
                             value={newCardNumber}
                             onChange={(e) => setNewCardNumber(e.target.value)}
                             className="w-full bg-[#120524] border border-white/15 rounded-[12px] px-3.5 py-2.5 text-xs font-bold text-white outline-none focus:border-emerald-500 font-mono"
@@ -1569,7 +1596,7 @@ document.body
                             <label className="block text-xs font-bold text-white/70 mb-1">Expiry</label>
                             <input
                               type="text"
-                              defaultValue="12/28"
+                              placeholder="MM/YY" disabled
                               className="w-full bg-[#120524] border border-white/15 rounded-[12px] px-3.5 py-2.5 text-xs font-bold text-white outline-none font-mono"
                             />
                           </div>
@@ -1577,7 +1604,7 @@ document.body
                             <label className="block text-xs font-bold text-white/70 mb-1">CVC</label>
                             <input
                               type="password"
-                              defaultValue="•••"
+                              placeholder="Handled at checkout" disabled
                               className="w-full bg-[#120524] border border-white/15 rounded-[12px] px-3.5 py-2.5 text-xs font-bold text-white outline-none font-mono"
                             />
                           </div>
@@ -1615,17 +1642,20 @@ document.body
                           <tr className="bg-white/5 border-b border-white/10 text-[10px] uppercase font-extrabold text-white/70">
                             <th className="py-3.5 px-4">Invoice ID</th>
                             <th className="py-3.5 px-4">Billing Date</th>
-                            <th className="py-3.5 px-4">Amount Paid</th>
+                            <th className="py-3.5 px-4">Amount</th>
                             <th className="py-3.5 px-4">Status</th>
                             <th className="py-3.5 px-4 text-right">Action</th>
                           </tr>
                         </thead>
                         <tbody className="text-xs font-semibold text-white">
+                          {!invoices.length && <tr><td colSpan={5} className="p-4 text-white/70">
+                            {billingLoading ? 'Loading invoices…' : billingError || 'No invoices yet.'}
+                          </td></tr>}
                           {invoices.map(inv => (
                             <tr key={inv.id} className="border-b border-white/10 hover:bg-white/10 transition-colors cursor-pointer/50 last:border-0">
                               <td className="py-3.5 px-4 font-mono text-emerald-400 font-bold">{inv.id}</td>
                               <td className="py-3.5 px-4 text-white/60">{inv.date}</td>
-                              <td className="py-3.5 px-4 text-white font-bold">${inv.amount.toFixed(2)}</td>
+                              <td className="py-3.5 px-4 text-white font-bold">{new Intl.NumberFormat(undefined, {style: 'currency', currency: inv.currency}).format(inv.amount)}</td>
                               <td className="py-3.5 px-4">
                                 <span className="bg-[#ECFDF5] text-[var(--color-semantic-positive)] px-2 py-0.5 rounded text-[10px] font-extrabold uppercase border border-emerald-500/30">
                                   {inv.status}
@@ -1761,12 +1791,7 @@ document.body
                   onChange={(e) => setInviteRole(e.target.value)}
                   className="w-full bg-white/5 border border-white/10 rounded-[16px] px-3 py-2.5 text-sm font-bold text-white outline-none focus:border-[var(--color-surface-raised)] focus:ring-1 focus:ring-[var(--color-surface-raised)] transition-all cursor-pointer"
                 >
-                  {(assignableRoles.length ? assignableRoles : [
-                    { role: 'Clinic Administrator', label: 'Clinic Administrator' },
-                    { role: 'Operations Manager', label: 'Operations Manager' },
-                    { role: 'Practice Manager', label: 'Practice Manager' },
-                    { role: 'Staff User', label: 'Staff User' }
-                  ]).map(r => (
+                  {assignableRoles.map(r => (
                     <option key={r.role} value={r.role} className="bg-[var(--color-surface)] text-white">{r.label}</option>
                   ))}
                 </select>

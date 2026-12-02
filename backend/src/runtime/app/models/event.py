@@ -20,6 +20,9 @@ class OperationalEventModel(Base):
     id = Column(String, primary_key=True, default=lambda: str(uuid.uuid4()))
     correlation_id = Column(String, index=True, nullable=True)  # Groups related events
 
+    org_id = Column(String, nullable=True)
+    clinic_id = Column(String, nullable=True)
+
     # --- Classification ---
     event_type = Column(String, nullable=False)        # e.g., EHR, Phone, Email, System
     source = Column(String, nullable=False)            # e.g., Practice Fusion, Twilio

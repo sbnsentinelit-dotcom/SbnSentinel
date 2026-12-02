@@ -1,18 +1,21 @@
+from app.core.authorization_errors import AuthorizationRefusal, scoped_lookup_error
 import math
 from datetime import datetime
 from typing import List, Optional
-from fastapi import APIRouter, HTTPException, Depends, status, Query, Response
+from app.api.permissions import PermissionRouter
+from fastapi import HTTPException, Depends, status, Query, Response, Request
 from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 from sqlalchemy import or_, func
 from app.db.database import get_db
 from app.api.deps import get_scoped_user, RoleChecker
+from app.api.finance_access import report_clinics, report_reader, report_writer
 from app.models.user import User, UserRole
 from app.models.encounter import EncounterModel
 from app.schemas.encounter import EncounterCreate, EncounterUpdate, EncounterResponse
 from app.core.config import get_deployment_currency
 
-router = APIRouter()
+router = PermissionRouter()
 
 
 def seed_default_encounters(db: Session):
@@ -169,6 +172,9 @@ def get_encounter_summary_stats(
     """
     query = scoped_encounter_query(db, current_user, clinic_id)
     total_count = query.count()
+    from app.api.permissions import effective_permissions
+    if "financial_reports.get_owner_summary" not in effective_permissions(db, current_user):
+        return {"total_encounters": total_count}
 
     total_charges = query.with_entities(func.coalesce(func.sum(EncounterModel.billing_amount), 0.0)).scalar() or 0.0
     paid_query = query.filter(EncounterModel.billing_status == "Paid")
@@ -191,9 +197,15 @@ def authorized_clinics(db: Session, current_user: User, clinic_id: Optional[str]
     here, before search, dates, pagination or totals (MS-001 / PR #8 A1)."""
     from app.core.access import visible_clinic_ids
     ids = visible_clinic_ids(db, current_user)
+    if ids is None:
+        if not clinic_id:
+            raise HTTPException(400, "Select a clinic or organization")
+        from app.api.case_scope import selected_clinic
+        return [selected_clinic(db, current_user, clinic_id).id]
     if clinic_id:
         if ids is not None and clinic_id not in ids:
-            raise HTTPException(status_code=404, detail="Clinic not found")
+            from app.models.clinic import ClinicModel
+            raise scoped_lookup_error(db, ClinicModel.id, clinic_id)
         return [clinic_id]
     return ids
 
@@ -207,12 +219,14 @@ def scoped_encounter_query(db: Session, current_user: User, clinic_id: Optional[
     return query
 
 
-def encounter_in_scope(db: Session, current_user: User, encounter_id: str) -> EncounterModel:
+def encounter_in_scope(db: Session, current_user: User, encounter_id: str, clinic_id=None) -> EncounterModel:
     """One encounter, only when it belongs to a clinic the caller may use; otherwise 404."""
     enc = db.query(EncounterModel).filter(EncounterModel.id == encounter_id).first()
-    ids = authorized_clinics(db, current_user) if enc is not None else None
-    if enc is None or (ids is not None and enc.clinic_id not in ids):
-        raise HTTPException(status_code=404, detail="Encounter record not found")
+    ids = authorized_clinics(db, current_user, clinic_id) if enc is not None else None
+    if enc is None:
+        raise HTTPException(404, "Not found")
+    if ids is not None and enc.clinic_id not in ids:
+        raise AuthorizationRefusal(404, "Not found")
     return enc
 
 
@@ -229,33 +243,41 @@ def _period_bounds(period: Optional[str]):
 
 @router.get("/revenue-overview")
 def get_revenue_overview(
+    request: Request,
+    org_id: Optional[str] = None,
     period: Optional[str] = Query("week", description="today | week | month"),
     clinic_id: Optional[str] = Query(None),
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_scoped_user)
+    current_user: User = Depends(report_reader)
 ):
     """Revenue Intelligence cards, trends, daily chart and claim-status ring for one period, all
     calculated from the encounters the caller may see."""
     from app.services import revenue_overview as rev
+    ids = report_clinics(request, db, current_user, org_id, clinic_id)
+    query = legacy_encounter_query(db).filter(EncounterModel.clinic_id.in_(ids))
     key, _start, _end = _period_bounds(period)
-    return rev.revenue_overview(scoped_encounter_query(db, current_user, clinic_id), key,
+    return rev.revenue_overview(query, key,
                                 rev.clinic_today(), get_deployment_currency())
 
 
 @router.get("/export")
 def export_encounters(
+    request: Request,
+    org_id: Optional[str] = None,
     period: Optional[str] = Query("week", description="today | week | month"),
     billing_status: Optional[str] = Query("all", description="all | paid | pending | denied | an exact status"),
     clinic_id: Optional[str] = Query(None),
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_scoped_user)
+    current_user: User = Depends(report_writer)
 ):
     """CSV of every billing record in the period that matches the status filter (not just one page)."""
     import csv
     import io
     from app.services import revenue_overview as rev
+    ids = report_clinics(request, db, current_user, org_id, clinic_id)
+    query = legacy_encounter_query(db).filter(EncounterModel.clinic_id.in_(ids))
     key, start, end = _period_bounds(period)
-    query = rev.status_filter(rev.in_dates(scoped_encounter_query(db, current_user, clinic_id), start, end),
+    query = rev.status_filter(rev.in_dates(query, start, end),
                               billing_status)
     currency = get_deployment_currency()
 
@@ -291,6 +313,7 @@ def get_all_encounters(
     status: Optional[str] = Query(None),
     billing_status: Optional[str] = Query(None),
     clinic_id: Optional[str] = Query(None),
+    org_id: Optional[str] = None,
     period: Optional[str] = Query(None, description="today | week | month (Revenue Intelligence table)"),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_scoped_user)
@@ -299,7 +322,13 @@ def get_all_encounters(
     Get clinical patient encounters with high-performance server-side pagination and facility scoping.
     """
     def selected_query():
-        query = scoped_encounter_query(db, current_user, clinic_id)
+        if org_id and current_user.role == UserRole.SYSTEM_ADMINISTRATOR.value and not clinic_id:
+            query = legacy_encounter_query(db)
+        else:
+            query = scoped_encounter_query(db, current_user, clinic_id)
+        if org_id:
+            from app.core.access import visible_clinic_ids
+            query = query.filter(EncounterModel.clinic_id.in_(visible_clinic_ids(db, current_user, org_id)))
         if period:
             from app.services.revenue_overview import in_dates
             _key, start, end = _period_bounds(period)
@@ -353,7 +382,7 @@ def trigger_seed_dubai(
     """
     from app.core.config import settings
     if getattr(settings, "ENVIRONMENT", "").upper() in ["PRODUCTION", "PROD"]:
-        raise HTTPException(status_code=403, detail="Demo data seeding is permanently disabled in production.")
+        raise AuthorizationRefusal(status_code=403, detail="Demo data seeding is permanently disabled in production.")
     from app.core.access import record
     from app.services.dubai_seed_service import DEMO_CLINIC_ID, DEMO_ORG_ID, seed_dubai_data
     try:
@@ -385,7 +414,7 @@ def create_encounter(
     Enforces write permissions and clinic facility ownership (BUG-026).
     """
     if current_user.role == UserRole.READ_ONLY_AUDITOR.value:
-        raise HTTPException(status_code=403, detail="Read-Only Auditor cannot create encounters")
+        raise AuthorizationRefusal(status_code=403, detail="Read-Only Auditor cannot create encounters")
 
     effective_clinic = encounter_in.clinic_id or getattr(current_user, 'clinic_id', None)
     if not effective_clinic:
@@ -430,6 +459,7 @@ def create_encounter(
 @router.get("/{encounter_id}/journey")
 def get_encounter_journey(
     encounter_id: str,
+    clinic_id: Optional[str] = None,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_scoped_user)
 ):
@@ -438,7 +468,7 @@ def get_encounter_journey(
     Returns encounter stages, timestamps, patient details, MRN, provider, department, insurance with clinic scope check.
     Enforces positive facility membership, preserves recorded timestamps without dynamic generation, and defaults missing insurance to 'Unknown'.
     """
-    enc = encounter_in_scope(db, current_user, encounter_id)
+    enc = encounter_in_scope(db, current_user, encounter_id, clinic_id)
 
     # Visits with events: stages, times, status and wait come from the recorded events.
     from app.services.patient_flow_service import journey_for_visit
@@ -486,6 +516,7 @@ def get_encounter_journey(
 def update_encounter(
     encounter_id: str,
     encounter_in: EncounterUpdate,
+    clinic_id: Optional[str] = None,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_scoped_user)
 ):
@@ -494,7 +525,7 @@ def update_encounter(
     Enforces write permissions and facility isolation (BUG-026).
     """
     if current_user.role == UserRole.READ_ONLY_AUDITOR.value:
-        raise HTTPException(status_code=403, detail="Read-Only Auditor cannot modify encounters")
+        raise AuthorizationRefusal(status_code=403, detail="Read-Only Auditor cannot modify encounters")
 
     from app.core.config import settings
     flow_fields = (encounter_in.status, encounter_in.journey_stage, encounter_in.stage_timestamps,
@@ -503,9 +534,9 @@ def update_encounter(
         # Report 05 §05.6: a visit's status, stages and wait are read-only in the workbook integration
         # profile (staff reports go to POST /patient-flow/visits/{id}/status as events). Clinical
         # charting (notes, diagnosis, medications) stays editable.
-        raise HTTPException(status_code=403, detail="Encounter status is read-only in workbook integration profile (Report 05 §05.6)")
+        raise AuthorizationRefusal(status_code=403, detail="Encounter status is read-only in workbook integration profile (Report 05 §05.6)")
 
-    enc = encounter_in_scope(db, current_user, encounter_id)
+    enc = encounter_in_scope(db, current_user, encounter_id, clinic_id)
 
     # A visit's flow status comes from its events. A person reports a change through
     # POST /patient-flow/visits/{id}/status, which records it as an event with the actor.
@@ -579,6 +610,7 @@ def update_encounter(
 @router.delete("/{encounter_id}/", status_code=status.HTTP_200_OK)
 def delete_encounter(
     encounter_id: str,
+    clinic_id: Optional[str] = None,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_scoped_user)
 ):
@@ -587,9 +619,9 @@ def delete_encounter(
     Enforces write permissions and facility isolation (BUG-026).
     """
     if current_user.role == UserRole.READ_ONLY_AUDITOR.value:
-        raise HTTPException(status_code=403, detail="Read-Only Auditor cannot delete encounters")
+        raise AuthorizationRefusal(status_code=403, detail="Read-Only Auditor cannot delete encounters")
 
-    enc = encounter_in_scope(db, current_user, encounter_id)
+    enc = encounter_in_scope(db, current_user, encounter_id, clinic_id)
 
     db.delete(enc)
     db.commit()

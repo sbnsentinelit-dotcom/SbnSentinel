@@ -106,7 +106,12 @@ class ClinicRoomModel(Base):
 
 class PatientFlowActionModel(Base):
     __tablename__ = "patient_flow_actions"
-    __table_args__ = (UniqueConstraint("idempotency_key", name="uq_patient_flow_actions_key"),)
+    __table_args__ = (
+        UniqueConstraint("org_id", "clinic_id", "action_type", "idempotency_key", name="uq_flow_action_retry"),
+        UniqueConstraint("org_id", "clinic_id", "suggestion_id", name="uq_flow_suggestion_decision"),
+    )
+    # Unresolved historical records are retained for review and excluded from served receipts.
+    org_id = Column(String, nullable=True)
 
     id = Column(Integer, primary_key=True, autoincrement=True)
     action_id = Column(String(40), nullable=False, index=True)

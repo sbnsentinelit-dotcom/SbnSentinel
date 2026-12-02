@@ -69,6 +69,8 @@ class OperationalActionModel(Base):
     __tablename__ = "governed_actions"
     __table_args__ = {'extend_existing': True}
     action_id = Column(String, primary_key=True)
+    org_id = Column(String, nullable=True)
+    clinic_id = Column(String, nullable=True)
     authorization_reference = Column(String, nullable=False)  # foreign key to decision
     journey_id = Column(String, nullable=False, index=True)
     action_type = Column(String)

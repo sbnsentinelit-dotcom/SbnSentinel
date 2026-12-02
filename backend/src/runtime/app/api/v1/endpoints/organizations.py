@@ -1,9 +1,11 @@
 """MS-001 Organization management: the Platform Administrator creates, views, edits, suspends and
 activates organizations. An Organization Administrator can read their own organization."""
+from app.core.authorization_errors import AuthorizationRefusal
 from datetime import datetime
 from typing import Optional
 
-from fastapi import APIRouter, Depends, HTTPException
+from app.api.permissions import PermissionRouter
+from fastapi import Depends, HTTPException
 from pydantic import BaseModel
 from sqlalchemy import func
 from sqlalchemy.orm import Session
@@ -16,7 +18,7 @@ from app.models.organization import OrganizationModel
 from app.models.user import User, UserRole
 from app.services import session_service
 
-router = APIRouter()
+router = PermissionRouter()
 platform_only = RoleChecker([UserRole.SYSTEM_ADMINISTRATOR.value])
 
 
@@ -33,6 +35,12 @@ def view(db: Session, org: OrganizationModel) -> dict:
             "created_at": _iso(org.created_date), "updated_at": _iso(org.updated_at),
             "suspended_at": _iso(org.suspended_at), "suspended_reason": org.suspended_reason,
             "clinics": clinics, "active_clinics": active_clinics, "users": users}
+
+
+def _read_view(db, org, actor):
+    if actor.role == UserRole.READ_ONLY_AUDITOR.value:
+        return {"id": org.id, "name": org.name, "status": org.status}
+    return view(db, org)
 
 
 def _org(db: Session, org_id: str) -> OrganizationModel:
@@ -71,7 +79,7 @@ def list_organizations(status: Optional[str] = None, db: Session = Depends(get_d
         q = q.filter(OrganizationModel.id == require_org(current_user))
     if status:
         q = q.filter(func.lower(OrganizationModel.status) == status.lower())
-    return [view(db, o) for o in q.order_by(OrganizationModel.name).all()]
+    return [_read_view(db, o, current_user) for o in q.order_by(OrganizationModel.name).all()]
 
 
 @router.post("", status_code=201)
@@ -106,13 +114,18 @@ def ownership_review(db: Session = Depends(get_db), actor: User = Depends(platfo
 @router.get("/{org_id}")
 def get_organization(org_id: str, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
     if not is_platform(current_user) and org_id != require_org(current_user):
-        raise HTTPException(status_code=404, detail="Organization not found")
-    return view(db, _org(db, org_id))
+        raise AuthorizationRefusal(404, "Not found")
+    return _read_view(db, _org(db, org_id), current_user)
 
 
 @router.patch("/{org_id}")
 def update_organization(org_id: str, payload: OrganizationUpdate, db: Session = Depends(get_db),
-                        actor: User = Depends(platform_only)):
+                        actor: User = Depends(get_current_user)):
+    """Edits the organization's profile fields (name, time zone). The Platform Administrator may edit any
+    organization; an Organization Administrator only its own (grant matrix Q7). Status, suspension and
+    activation stay with the Platform Administrator on their own routes."""
+    if not is_platform(actor) and org_id != actor.org_id:
+        raise AuthorizationRefusal(404, "Not found")
     org = _org(db, org_id)
     before = {"name": org.name, "time_zone": org.time_zone}
     data = payload.model_dump(exclude_unset=True)

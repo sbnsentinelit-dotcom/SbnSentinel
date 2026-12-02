@@ -1,7 +1,8 @@
+import { FlowTable } from './PatientFlowLayout';
 import React, { useState, useEffect, useLayoutEffect, useRef, useMemo, useCallback } from 'react';
 import { createPortal } from 'react-dom';
 import { fetchWithAuth } from '@/utils/fetchWithAuth';
-import { FlowActionResult, FlowCard, FlowRow, FlowSnapshot, clinicTime, newIdempotencyKey, postFlow, sparkPath, trendClass } from '@/utils/patientFlow';
+import { isQueueSnapshot, FlowActionResult, FlowCard, FlowRow, FlowSnapshot, clinicTime, newIdempotencyKey, postFlow, sparkPath, trendClass } from '@/utils/patientFlow';
 import { Users, UserCheck, Clock, AlertCircle, Search, Filter, Download, Calendar, Activity, ChevronLeft, ChevronRight, LayoutGrid, Stethoscope, Check, CreditCard, ShieldCheck, ShieldAlert, Camera, RefreshCw, Scan, Sparkles, Phone, X, FileText } from 'lucide-react';
 import { useSelector } from 'react-redux';
 import { RootState } from '@/store';
@@ -33,7 +34,17 @@ const parseSOAPNotes = (noteStr: string) => {
 const ModalPortal: React.FC<{ children: React.ReactNode }> = ({ children }) =>
   typeof document === 'undefined' ? null : createPortal(children, document.body);
 
-export const PatientFlowView: React.FC = () => {
+type FlowProps = { grants?: ReadonlySet<string>; initialFlow?: FlowSnapshot; clinicSelector?: React.ReactNode;
+  viewPreference?: React.RefObject<"queue" | "directory" | null> };
+
+export const PatientFlowView = ({ grants, initialFlow, viewPreference, clinicSelector }: FlowProps) => {
+  const can = (permission: string) => grants?.has(permission) === true;
+  const canEditChart = can('encounters.update_encounter');
+  const canScan = can('insurance.simulate_ocr_scan');
+  const canVerify = can('insurance.verify_patient_eligibility');
+  const canSetupRooms = can('patient_flow.post_room');
+  const canRemoveRooms = can('patient_flow.delete_room');
+  const canReadInsurance = (ref?: string | null) => can(ref ? 'insurance.get_patient_insurance_by_ref' : 'insurance.get_patient_insurance_details');
   const stats = useSelector((state: RootState) => state.signals.stats);
   const events = useSelector((state: RootState) => state.signals.events);
 
@@ -88,30 +99,33 @@ export const PatientFlowView: React.FC = () => {
 
   // Live Patient Flow snapshot: queue, cards, trends, rooms and suggestions, all calculated on the
   // server from the clinic's visit events for the selected period and filter.
-  const [flow, setFlow] = useState<FlowSnapshot | null>(null);
+  const [flow, setFlow] = useState<FlowSnapshot | null>(initialFlow ?? null);
   const [flowError, setFlowError] = useState(false);
   const flowRequest = useRef(0);
+  const scopeClinic = initialFlow?.clinic_id;
   const flowParams = useMemo(() => {
     const params = new URLSearchParams({ period: dateFilter });
+    if (scopeClinic) params.set('clinic_id', scopeClinic);
     if (activeFilter === 'High Priority') params.append('priority', 'Urgent');
     else if (activeFilter) params.append('department', activeFilter);
     return params.toString();
-  }, [dateFilter, activeFilter]);
+  }, [dateFilter, activeFilter, scopeClinic]);
   const fetchFlow = useCallback(async () => {
     const request = ++flowRequest.current;
     try {
       const res = await fetchWithAuth(`/api/v1/patient-flow?${flowParams}`);
       if (!res.ok) throw new Error(String(res.status));
-      const data: FlowSnapshot = await res.json();
+      const data = await res.json();
+      if (!isQueueSnapshot(data) || (scopeClinic && data.clinic_id !== scopeClinic)) throw new Error("Invalid queue response");
       // A late answer for an earlier period or filter is ignored.
       if (request === flowRequest.current) {
         setFlow(data);
         setFlowError(false);
       }
     } catch {
-      if (request === flowRequest.current) setFlowError(true);
+      if (request === flowRequest.current) { setFlow(null); setFlowError(true); }
     }
-  }, [flowParams]);
+  }, [flowParams, scopeClinic]);
   useEffect(() => {
     fetchFlow();
     const timer = setInterval(fetchFlow, 20000);
@@ -132,7 +146,7 @@ export const PatientFlowView: React.FC = () => {
     const encId = selectedPatientEncounter?.id;
     // Reset journeyData immediately upon switch so unkeyed stale cache never appears under new patient's name
     setJourneyData(null);
-    if (encId) {
+    if (encId && can('encounters.get_encounter_journey')) {
       fetchWithAuth(`/api/v1/encounters/${encId}/journey`)
         .then(res => res && res.ok ? res.json() : null)
         .then(data => {
@@ -165,21 +179,16 @@ export const PatientFlowView: React.FC = () => {
   const [modalActiveTab, setModalActiveTab] = useState<'soap' | 'rx' | 'vitals'>('soap');
 
   const fetchEncounters = async () => {
+    if (!can('encounters.get_all_encounters')) { setIsLoadingEncounters(false); return; }
     try {
-      let response = await fetchWithAuth('/api/v1/encounters');
+      const response = await fetchWithAuth('/api/v1/encounters');
       if (response && response.ok) {
         const data = await response.json();
         setEncounters(Array.isArray(data) ? data : []);
       }
     } catch (error) {
       console.error("Failed to fetch encounters:", error);
-      try {
-        const fb = await fetchWithAuth('/api/v1/encounters/');
-        if (fb && fb.ok) {
-          const fbData = await fb.json();
-          setEncounters(Array.isArray(fbData) ? fbData : []);
-        }
-      } catch (e2) {}
+      setEncounters([]);
     } finally {
       setIsLoadingEncounters(false);
     }
@@ -191,7 +200,13 @@ export const PatientFlowView: React.FC = () => {
   }, []);
 
   // Mode switcher: 'directory' (500 UAE Patients Master Dataset from Excel) vs 'queue'
-  const [viewMode, setViewMode] = useState<'queue' | 'directory'>('directory');
+  const directoryAllowed = can('patients.get_all_uae_patients');
+  const [viewMode, setViewMode] = useState<'queue' | 'directory'>(
+    directoryAllowed ? viewPreference?.current ?? 'directory' : 'queue');
+  const selectView = (mode: 'queue' | 'directory') => {
+    if (viewPreference) viewPreference.current = mode;
+    setViewMode(mode);
+  };
   const [patientsList, setPatientsList] = useState<any[]>([]);
   // The total is what the server reports (X-Total-Count); nothing fixed is shown before it answers.
   const [totalPatients, setTotalPatients] = useState(0);
@@ -203,6 +218,7 @@ export const PatientFlowView: React.FC = () => {
   const [patientPageSize, setPatientPageSize] = useState(20);
 
   const fetchPatientsDirectory = async (page = patientPage, size = patientPageSize, search = patientSearch, em = emirateFilter, pay = payerFilter) => {
+    if (!can('patients.get_all_uae_patients')) { setIsLoadingPatients(false); return; }
     try {
       setIsLoadingPatients(true);
       const params = new URLSearchParams({
@@ -368,32 +384,28 @@ export const PatientFlowView: React.FC = () => {
     }
   }, [selectedRoom, roomAssignments, encounters]);
 
+  const saveChart = async (encId: string) => {
+    const combinedNotes = `Subjective: ${soapS}\n\nObjective: ${soapO}\n\nAssessment: ${soapA}\n\nPlan: ${soapP}`;
+    await fetchWithAuth(`/api/v1/encounters/${encodeURIComponent(encId)}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ diagnosis: editingDiagnosis, clinical_notes: combinedNotes, medications: editingMedications }),
+    });
+    return combinedNotes;
+  };
+
   const handleSaveCharting = async (encId: string) => {
     setIsSavingChart(true);
     setSaveChartSuccess(false);
-
-    // Combine individual SOAP fields
-    const combinedNotes = `Subjective: ${soapS}\n\nObjective: ${soapO}\n\nAssessment: ${soapA}\n\nPlan: ${soapP}`;
-
     try {
-      const response = await fetch(`${process.env.NEXT_PUBLIC_BACKEND_URL}/api/v1/encounters/${encId}`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          diagnosis: editingDiagnosis,
-          clinical_notes: combinedNotes,
-          medications: editingMedications
-        })
-      });
-      if (response.ok) {
-        setSaveChartSuccess(true);
-        setEditingNotes(combinedNotes);
-        fetchEncounters();
-        window.dispatchEvent(new CustomEvent('show-sentinel-toast', { detail: { message: '💾 Patient SOAP notes & chart details saved to database successfully!', type: 'success' } }));
-        setTimeout(() => setSaveChartSuccess(false), 2000);
-      }
+      const combinedNotes = await saveChart(encId);
+      setSaveChartSuccess(true);
+      setEditingNotes(combinedNotes);
+      fetchEncounters();
+      toast('💾 Patient SOAP notes & chart details saved to database successfully!');
+      setTimeout(() => setSaveChartSuccess(false), 2000);
     } catch (err) {
-      console.error("Failed to save patient chart details:", err);
+      toast(`Chart details could not be saved. ${(err as Error).message}`, 'error');
     } finally {
       setIsSavingChart(false);
     }
@@ -905,10 +917,11 @@ export const PatientFlowView: React.FC = () => {
         </div>
 
         <div className="flex flex-wrap items-center gap-3">
+          {clinicSelector}
           {/* View Switcher: Live Flow vs 500 Patient Directory */}
           <div className="flex items-center gap-1.5 bg-white/5 border border-white/10 p-1 rounded-[14px]">
             <button
-              onClick={() => setViewMode('queue')}
+              onClick={() => selectView('queue')}
               className={`flex items-center gap-1.5 px-4 py-2 rounded-[10px] text-xs font-bold transition-all cursor-pointer ${
                 viewMode === 'queue'
                   ? 'bg-gradient-to-r from-purple-600 to-indigo-600 text-white shadow-md'
@@ -917,8 +930,8 @@ export const PatientFlowView: React.FC = () => {
             >
               <Clock className="w-3.5 h-3.5" /> Live Flow Queue
             </button>
-            <button
-              onClick={() => setViewMode('directory')}
+            {directoryAllowed && <button
+              onClick={() => selectView('directory')}
               className={`flex items-center gap-1.5 px-4 py-2 rounded-[10px] text-xs font-bold transition-all cursor-pointer ${
                 viewMode === 'directory'
                   ? 'bg-gradient-to-r from-emerald-600 to-teal-600 text-white shadow-md'
@@ -926,7 +939,7 @@ export const PatientFlowView: React.FC = () => {
               }`}
             >
               <Users className="w-3.5 h-3.5" /> {totalPatients} UAE Patients (Master Sheet)
-            </button>
+            </button>}
           </div>
         </div>
       </div>
@@ -1350,18 +1363,18 @@ export const PatientFlowView: React.FC = () => {
                       </p>
                     </div>
                     <div className="flex gap-2">
-                      <button
+                      {can('patient_flow.post_visit_room') && <button
                         onClick={() => handleRejectAssignment(assignment.encounterId)}
                         className="px-4 py-1.5 rounded-lg text-xs font-bold text-red-400 bg-red-500/10 hover:bg-red-500/20 transition-colors"
                       >
                         Reject
-                      </button>
-                      <button
+                      </button>}
+                      {can('patient_flow.post_visit_room') && <button
                         onClick={() => handleApproveAssignment(assignment.encounterId, assignment.roomName)}
                         className="px-4 py-1.5 rounded-lg text-xs font-bold text-emerald-400 bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-500/40 transition-colors flex items-center gap-1"
                       >
                         <Check className="w-3.5 h-3.5" /> Approve Action
-                      </button>
+                      </button>}
                     </div>
                   </div>
                 ))}
@@ -1369,12 +1382,7 @@ export const PatientFlowView: React.FC = () => {
             </div>
           )}
 
-          <div className="bg-gradient-to-br from-[var(--color-surface-raised)] to-[var(--color-surface)] border border-white/10 rounded-[24px] p-8 shadow-[0_20px_50px_rgba(46,16,85,0.3)] text-white">
-            <div className="flex items-center justify-between mb-6">
-              <h3 className="text-base font-bold text-white">Live Waiting Queue</h3>
-            </div>
-            <div className="overflow-x-auto">
-              <table className="w-full text-left border-collapse">
+          <FlowTable title="Live Waiting Queue">
                 <thead>
                   <tr className="border-b border-white/10 text-[11px] uppercase text-white/70">
                     <th className="pb-4 font-extrabold tracking-wider px-2">Patient</th>
@@ -1438,7 +1446,7 @@ export const PatientFlowView: React.FC = () => {
                           {row.next_owner && <p className="text-white/50 font-semibold">Follow-up: {row.next_owner}</p>}
                         </td>
                         <td className="py-4 px-2">
-                          <select
+                          {can('patient_flow.post_visit_status') ? <select
                             value={row.status}
                             onClick={(e) => e.stopPropagation()}
                             onChange={async (e) => {
@@ -1461,11 +1469,11 @@ export const PatientFlowView: React.FC = () => {
                             <option className="bg-[var(--color-surface)] text-white" value="In Consultation">In Consultation</option>
                             <option className="bg-[var(--color-surface)] text-white" value="Completed">Completed</option>
                             <option className="bg-[var(--color-surface)] text-white" value="Delayed">Delayed</option>
-                          </select>
+                          </select> : <span>{row.status}</span>}
                         </td>
                         <td className="py-4 px-2 text-right">
                           <div className="flex items-center gap-2 justify-end">
-                            {(row.status === 'Waiting' || row.status === 'Delayed') && (
+                            {can('patient_flow.post_visit_room') && (row.status === 'Waiting' || row.status === 'Delayed') && (
                               <button
                                 onClick={(e) => {
                                   e.stopPropagation();
@@ -1478,23 +1486,21 @@ export const PatientFlowView: React.FC = () => {
                                 {recommendedRoom ? `✓ Assign ${recommendedRoom} (Recommended)` : 'No room free'}
                               </button>
                             )}
-                            <button
+                            {canReadInsurance(row.patient_ref) && <button
                               onClick={(e) => { e.stopPropagation(); handleOpenHealthCard(row.patient_name || '', row.patient_ref); }}
                               className="text-[11px] font-bold text-white/80 bg-white/5 border border-white/10 hover:text-white px-3 py-1.5 rounded-[8px] hover:bg-white/10 transition-all flex items-center gap-1 active:scale-95"
                               title="View comprehensive patient history, active medications, and recent lab results"
                             >
                               <CreditCard className="w-3.5 h-3.5" /> Health Card
-                            </button>
-                            <button onClick={(e) => { e.stopPropagation(); handleCallPatient(row); }} className="text-[11px] font-bold text-blue-400 bg-blue-500/20 border border-blue-500/30 px-3 py-1.5 rounded-[8px] hover:bg-blue-500/30 transition-colors hover:scale-105 active:scale-95 cursor-pointer" title="Initiate a secure VoIP call to the patient's registered contact number">Call</button>
+                            </button>}
+                            {can('patient_flow.post_visit_call') && <button onClick={(e) => { e.stopPropagation(); handleCallPatient(row); }} className="text-[11px] font-bold text-blue-400 bg-blue-500/20 border border-blue-500/30 px-3 py-1.5 rounded-[8px] hover:bg-blue-500/30 transition-colors hover:scale-105 active:scale-95 cursor-pointer" title="Initiate a secure VoIP call to the patient's registered contact number">Call</button>}
                           </div>
                         </td>
                       </tr>
                     );
                   })}
                 </tbody>
-              </table>
-            </div>
-          </div>
+          </FlowTable>
         </div>
 
         {/* Heat Map & AI suggestions */}
@@ -1504,12 +1510,12 @@ export const PatientFlowView: React.FC = () => {
               <h3 className="text-base font-bold text-white flex items-center gap-2">
                 <LayoutGrid className="w-5 h-5 text-[var(--color-accent)]" /> Clinic Heat Map
               </h3>
-              <button
+              {canSetupRooms && <button
                 onClick={() => setIsAddRoomModalOpen(true)}
                 className="bg-white/10 hover:bg-white/20 border border-white/20 text-white font-bold text-xs px-3 py-1.5 rounded-[12px] transition-all hover:scale-105 active:scale-95 cursor-pointer flex items-center gap-1.5"
               >
                 + Add Room
-              </button>
+              </button>}
             </div>
             <div className="grid grid-cols-2 gap-4">
               {Object.keys(roomAssignments).map((roomName) => {
@@ -1536,7 +1542,7 @@ export const PatientFlowView: React.FC = () => {
                     onClick={() => setSelectedRoom(roomName)}
                     className={`${bgClass} border rounded-[16px] p-4 text-center cursor-pointer transition-all duration-300 transform hover:scale-[1.03] active:scale-95 premium-shadow relative group`}
                     >
-                    <button
+                    {canRemoveRooms && <button
                       onClick={async (e) => {
                         e.stopPropagation();
                         if (!confirm(`Are you sure you want to remove ${roomName}?`)) return;
@@ -1555,7 +1561,7 @@ export const PatientFlowView: React.FC = () => {
                       title="Delete Room"
                     >
                       ✕
-                    </button>
+                    </button>}
                     <p className={`text-[10px] font-extrabold ${colorClass} uppercase mb-1 tracking-wider`}>{roomName}</p>
                     <p className="text-sm font-bold text-white truncate">{stateLabel}</p>
                     {room.status === 'Occupied' && room.provider && (
@@ -1615,20 +1621,20 @@ export const PatientFlowView: React.FC = () => {
                     {suggestion ? suggestion.text : 'No suggestions right now: no provider is running late and no patient is waiting past the target time.'}
                   </p>
                   <div className="flex gap-3">
-                    <button
+                    {can('patient_flow.post_suggestion_approve') && <button
                       onClick={() => act('approve')}
                       disabled={!suggestion}
                       className="flex-1 bg-[#2563EB] hover:bg-[#1D4ED8] text-white font-bold py-2.5 rounded-[16px] text-xs transition-colors hover:scale-[1.02] active:scale-95 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
                     >
                       Approve
-                    </button>
-                    <button
+                    </button>}
+                    {can('patient_flow.post_suggestion_dismiss') && <button
                       onClick={() => act('dismiss')}
                       disabled={!suggestion}
                       className="flex-1 bg-white/5 border border-white/10 hover:bg-white/10 text-white font-bold py-2.5 rounded-[16px] text-xs transition-colors hover:scale-[1.02] active:scale-95 disabled:opacity-40 disabled:cursor-not-allowed"
                     >
                       Dismiss
-                    </button>
+                    </button>}
                   </div>
                 </>
               );
@@ -1710,7 +1716,7 @@ export const PatientFlowView: React.FC = () => {
                   </h4>
                   <p className="text-xs text-white/70 mb-4">Simulate taking a snapshot of the health card. Our AI will automatically parse the parameters.</p>
 
-                  <button
+                  {canScan && <button
                     onClick={handleOCRScan}
                     disabled={isScanning}
                     className="w-full py-3 bg-[#F5F3FF] border border-[#DDD6FE] hover:bg-white/10 text-[var(--color-surface)] font-bold text-xs rounded-[16px] transition-all flex items-center justify-center gap-2 active:scale-98"
@@ -1724,7 +1730,7 @@ export const PatientFlowView: React.FC = () => {
                         <Scan className="w-4 h-4" /> Scan Card with OCR AI
                       </>
                     )}
-                  </button>
+                  </button>}
 
                   {validation !== null && (
                     <div className="mt-3 bg-[#ECFDF5] text-[var(--color-semantic-positive)] border border-emerald-500/30 px-3 py-2 rounded-[10px] text-[10px] font-extrabold flex justify-between items-center">
@@ -1791,7 +1797,7 @@ export const PatientFlowView: React.FC = () => {
                     </div>
                   </div>
 
-                  <button
+                  {canVerify && <button
                     onClick={handleVerifyEligibility}
                     disabled={isVerifying}
                     className="w-full mt-4 bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-500 hover:to-indigo-500 text-white font-extrabold py-3.5 rounded-[16px] text-xs shadow-lg transition-all hover:scale-[1.01] active:scale-98 cursor-pointer flex items-center justify-center gap-2"
@@ -1805,7 +1811,7 @@ export const PatientFlowView: React.FC = () => {
                         <ShieldCheck className="w-4 h-4" /> Verify Insurance Eligibility
                       </>
                     )}
-                  </button>
+                  </button>}
 
                   {validationError && (
                     <div className="mt-3 bg-rose-50 border border-rose-100 text-rose-600 rounded-[10px] px-3 py-2 text-xs font-bold flex items-center gap-1.5 animate-in slide-in-from-top-1">
@@ -2050,7 +2056,7 @@ export const PatientFlowView: React.FC = () => {
                 <div className="bg-white/5 border border-white/10 rounded-[16px] p-4">
                   <span className="text-[9px] text-white/50 font-bold uppercase tracking-wider block mb-1">Current Status</span>
                   <div className="flex gap-2">
-                    {['Available', 'Occupied', 'Cleaning'].map((st) => {
+                    {!can('patient_flow.post_room_status') ? <span>{roomAssignments[selectedRoom]?.status}</span> : ['Available', 'Occupied', 'Cleaning'].map((st) => {
                       const isActive = roomAssignments[selectedRoom]?.status === st;
                       let colorStyle = 'border-white/10 text-white/60 hover:bg-white/5';
                       if (isActive) {
@@ -2146,7 +2152,7 @@ export const PatientFlowView: React.FC = () => {
 
                           {/* Quick Actions Footer */}
                           <div className="space-y-2 pt-3 border-t border-white/10">
-                            <button
+                            {canReadInsurance(enc.patient_ref) && <button
                               onClick={() => {
                                 handleOpenHealthCard(enc.patient_name, enc.patient_ref);
                                 setSelectedRoom(null);
@@ -2154,13 +2160,13 @@ export const PatientFlowView: React.FC = () => {
                               className="w-full py-2 bg-indigo-900/30 border border-indigo-500/50 hover:bg-indigo-500/30 text-indigo-300 font-bold text-xs rounded-[10px] transition-all flex items-center justify-center gap-1.5 active:scale-95 cursor-pointer"
                             >
                               <CreditCard className="w-4 h-4" /> Verify Benefit Insurance
-                            </button>
-                            <button
+                            </button>}
+                            {can('patient_flow.post_visit_call') && <button
                               onClick={() => handleCallPatient(enc)}
                               className="w-full py-2 bg-blue-900/30 border border-blue-500/50 hover:bg-blue-500/30 text-blue-400 font-bold text-xs rounded-[10px] transition-all flex items-center justify-center gap-1.5 active:scale-95 cursor-pointer"
                             >
                               <Phone className="w-4 h-4" /> Outbound TTS Call
-                            </button>
+                            </button>}
                             <button
                               onClick={() => handleDownloadPatientReport(enc)}
                               className="w-full py-2 bg-emerald-900/30 border border-emerald-500/50 hover:bg-emerald-500/30 text-emerald-400 font-bold text-xs rounded-[10px] transition-all flex items-center justify-center gap-1.5 active:scale-95 cursor-pointer"
@@ -2218,7 +2224,7 @@ export const PatientFlowView: React.FC = () => {
                               {modalActiveTab === 'soap' && (
                                 <div className="space-y-4 animate-in fade-in duration-200">
                                   {/* SOAP prefill quick templates */}
-                                  <div className="bg-white/5 border border-white/10 rounded-[16px] p-3.5">
+                                  {canEditChart && <div className="bg-white/5 border border-white/10 rounded-[16px] p-3.5">
                                     <span className="text-[9px] text-white/50 font-extrabold uppercase tracking-wider block mb-2">Prefill Quick Templates</span>
                                     <div className="flex gap-2">
                                       <button
@@ -2258,7 +2264,7 @@ export const PatientFlowView: React.FC = () => {
                                         Adult Wellness
                                       </button>
                                     </div>
-                                  </div>
+                                  </div>}
 
                                   <div className="space-y-3">
                                     <div>
@@ -2271,6 +2277,7 @@ export const PatientFlowView: React.FC = () => {
                                       </div>
                                       <textarea
                                         value={soapS}
+                                        readOnly={!canEditChart}
                                         onChange={(e) => setSoapS(e.target.value)}
                                         rows={2}
                                         placeholder="Patient complaints, feelings, or symptom descriptions..."
@@ -2288,6 +2295,7 @@ export const PatientFlowView: React.FC = () => {
                                       </div>
                                       <textarea
                                         value={soapO}
+                                        readOnly={!canEditChart}
                                         onChange={(e) => setSoapO(e.target.value)}
                                         rows={2}
                                         placeholder="Measurable findings, physical exam observations, BP..."
@@ -2305,6 +2313,7 @@ export const PatientFlowView: React.FC = () => {
                                       </div>
                                       <textarea
                                         value={soapA}
+                                        readOnly={!canEditChart}
                                         onChange={(e) => setSoapA(e.target.value)}
                                         rows={2}
                                         placeholder="Clinical assessment, diagnostics, differential diagnosis..."
@@ -2322,6 +2331,7 @@ export const PatientFlowView: React.FC = () => {
                                       </div>
                                       <textarea
                                         value={soapP}
+                                        readOnly={!canEditChart}
                                         onChange={(e) => setSoapP(e.target.value)}
                                         rows={2}
                                         placeholder="Prescription changes, follow-up timelines, referrals..."
@@ -2340,6 +2350,7 @@ export const PatientFlowView: React.FC = () => {
                                     <input
                                       type="text"
                                       value={editingDiagnosis}
+                                      readOnly={!canEditChart}
                                       onChange={(e) => setEditingDiagnosis(e.target.value)}
                                       placeholder="e.g. I10 (Essential Hypertension)"
                                       className="w-full bg-[#180A2E] border border-white/20 text-xs font-bold text-white placeholder:text-white/60 rounded-[10px] px-3 py-2 outline-none focus:border-blue-500 transition-all"
@@ -2350,6 +2361,7 @@ export const PatientFlowView: React.FC = () => {
                                     <label className="text-[10px] text-white/50 font-extrabold uppercase block mb-1">Medications & Rx Dosage</label>
                                     <textarea
                                       value={editingMedications}
+                                      readOnly={!canEditChart}
                                       onChange={(e) => setEditingMedications(e.target.value)}
                                       rows={4}
                                       placeholder="e.g. Lisinopril 10mg daily PO. Refills: 3"
@@ -2385,7 +2397,7 @@ export const PatientFlowView: React.FC = () => {
                                   <div className="bg-white/5 border border-white/10 rounded-[16px] p-4 space-y-3">
                                     <span className="text-[9px] text-indigo-300 font-extrabold uppercase tracking-wider block">Verification & Communications</span>
                                     <div className="flex gap-2">
-                                      <button
+                                      {canReadInsurance(enc.patient_ref) && <button
                                         onClick={() => {
                                           handleOpenHealthCard(enc.patient_name, enc.patient_ref);
                                           setSelectedRoom(null);
@@ -2393,13 +2405,13 @@ export const PatientFlowView: React.FC = () => {
                                         className="flex-1 py-2 bg-indigo-900/30 border border-indigo-500/50 hover:bg-indigo-500/30 text-indigo-300 font-bold text-xs rounded-[10px] transition-all flex items-center justify-center gap-1.5 active:scale-95 cursor-pointer"
                                       >
                                         <CreditCard className="w-4 h-4" /> Verify Insurance
-                                      </button>
-                                      <button
+                                      </button>}
+                                      {can('patient_flow.post_visit_call') && <button
                                         onClick={() => handleCallPatient(enc)}
                                         className="flex-1 py-2 bg-blue-900/30 border border-blue-500/50 hover:bg-blue-500/30 text-blue-400 font-bold text-xs rounded-[10px] transition-all flex items-center justify-center gap-1.5 active:scale-95 cursor-pointer"
                                       >
                                         <Phone className="w-4 h-4" /> Outbound Call
-                                      </button>
+                                      </button>}
                                     </div>
                                   </div>
                                 </div>
@@ -2408,7 +2420,7 @@ export const PatientFlowView: React.FC = () => {
                           </div>
 
                           <div className="flex gap-3 pt-3 border-t border-white/10 w-full">
-                            <button
+                            {canEditChart && <button
                               onClick={() => handleSaveCharting(enc.id)}
                               disabled={isSavingChart}
                               className={`flex-1 py-2.5 text-xs font-bold rounded-[10px] transition-all cursor-pointer text-center ${saveChartSuccess
@@ -2417,21 +2429,12 @@ export const PatientFlowView: React.FC = () => {
                                 }`}
                             >
                               {isSavingChart ? 'Saving Patient Record...' : saveChartSuccess ? '✓ Chart Notes Saved Successfully' : 'Save Charting Details'}
-                            </button>
-                            <button
+                            </button>}
+                            {canEditChart && can('patient_flow.post_visit_status') && <button
                               onClick={async () => {
                                 try {
                                   // Auto-save charting values first on checkout!
-                                  const combinedNotes = `Subjective: ${soapS}\n\nObjective: ${soapO}\n\nAssessment: ${soapA}\n\nPlan: ${soapP}`;
-                                  await fetchWithAuth(`/api/v1/encounters/${enc.id}`, {
-                                    method: 'PUT',
-                                    headers: { 'Content-Type': 'application/json' },
-                                    body: JSON.stringify({
-                                      diagnosis: editingDiagnosis,
-                                      clinical_notes: combinedNotes,
-                                      medications: editingMedications
-                                    })
-                                  });
+                                  await saveChart(enc.id);
                                   // The checkout is recorded as an event (with the actor).
                                   await postFlow(`/visits/${encodeURIComponent(enc.id)}/status`, { status: 'Completed' });
                                   toast(`${enc.patient_name} checked out.`);
@@ -2446,8 +2449,8 @@ export const PatientFlowView: React.FC = () => {
                               className="py-2.5 px-4 bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs rounded-[10px] transition-colors hover:scale-[1.01] active:scale-98 cursor-pointer text-center"
                             >
                               Checkout Patient (Completed)
-                            </button>
-                            <button
+                            </button>}
+                            {can('patient_flow.post_visit_status') && <button
                               onClick={async () => {
                                 try {
                                   await postFlow(`/visits/${encodeURIComponent(enc.id)}/status`, { status: 'Waiting' });
@@ -2462,7 +2465,7 @@ export const PatientFlowView: React.FC = () => {
                               className="py-2.5 px-3 bg-white/10 hover:bg-white/20 border border-white/20 text-white font-bold text-xs rounded-[10px] transition-colors cursor-pointer"
                             >
                               Return to Queue
-                            </button>
+                            </button>}
                           </div>
                         </div>
 
@@ -2472,7 +2475,7 @@ export const PatientFlowView: React.FC = () => {
                 )}
 
                 {/* Available view: assign patient + doctor */}
-                {roomAssignments[selectedRoom]?.status === 'Available' && (
+                {(can('patient_flow.post_visit_room') || can('patient_flow.post_room_doctor')) && roomAssignments[selectedRoom]?.status === 'Available' && (
                   <div className="bg-white/5 border border-white/10 rounded-[16px] p-4 space-y-4">
 
                     {/* Decision Support Recommendation Badge */}
@@ -2481,7 +2484,7 @@ export const PatientFlowView: React.FC = () => {
                     </div>
 
                     {/* Patient Assignment */}
-                    <div>
+                    {can('patient_flow.post_visit_room') && <div>
                       <span className="text-[9px] text-white/50 font-bold uppercase tracking-wider block mb-2">👤 Patient — {selectedRoom}</span>
                       {(flow?.queue || []).filter(e => e.status === 'Waiting' || e.status === 'Delayed').length > 0 ? (
                         <select
@@ -2506,10 +2509,10 @@ export const PatientFlowView: React.FC = () => {
                       ) : (
                         <p className="text-xs text-white/60 font-semibold">No patients currently waiting in the queue.</p>
                       )}
-                    </div>
+                    </div>}
 
                     {/* Doctor Assignment */}
-                    <div>
+                    {can('patient_flow.post_room_doctor') && <div>
                       <span className="text-[9px] text-white/50 font-bold uppercase tracking-wider block mb-2">🩺 Assign Doctor — {selectedRoom}</span>
                       <select
                         value={assignTargetDoctor}
@@ -2523,7 +2526,7 @@ export const PatientFlowView: React.FC = () => {
                           </option>
                         ))}
                       </select>
-                    </div>
+                    </div>}
 
                     {/* Already assigned doctor badge */}
                     {roomAssignments[selectedRoom]?.doctorId && (() => {
@@ -2531,10 +2534,10 @@ export const PatientFlowView: React.FC = () => {
                       return currentDoc ? (
                         <div className="flex items-center justify-between bg-purple-500/10 border border-purple-500/30 rounded-[10px] px-3 py-2">
                           <p className="text-[10px] text-purple-300 font-bold">Currently Assigned: {currentDoc.name}</p>
-                          <button
+                          {can('patient_flow.post_room_doctor') && <button
                             onClick={() => setRoomDoctor(selectedRoom, null)}
                             className="text-[9px] text-rose-400 hover:text-rose-300 font-bold"
-                          >Remove</button>
+                          >Remove</button>}
                         </div>
                       ) : null;
                     })()}
@@ -2569,12 +2572,12 @@ export const PatientFlowView: React.FC = () => {
                     <p className="text-xs text-white/60 font-semibold leading-relaxed">
                       This room is currently flagged for cleaning & sanitation protocols.
                     </p>
-                    <button
+                    {can('patient_flow.post_room_status') && <button
                       onClick={() => setRoomStatus(selectedRoom, 'Available')}
                       className="w-full py-2 bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs rounded-[10px] transition-colors cursor-pointer"
                     >
                       Finish Cleaning & Make Available
-                    </button>
+                    </button>}
                   </div>
                 )}
               </div>
@@ -2596,7 +2599,7 @@ export const PatientFlowView: React.FC = () => {
         );
       })()}
       {/* Custom Glassmorphism Add Room Modal */}
-      {isAddRoomModalOpen && (
+      {canSetupRooms && isAddRoomModalOpen && (
         <ModalPortal>
         <div className="fixed inset-0 z-[9999] flex items-center justify-center bg-black/60 backdrop-blur-md animate-in fade-in">
           <div className="bg-[var(--color-surface)] border border-white/20 rounded-[28px] w-full max-w-md p-6 shadow-[0_25px_60px_rgba(0,0,0,0.9)] animate-in zoom-in-95 text-white">

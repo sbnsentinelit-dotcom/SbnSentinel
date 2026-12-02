@@ -25,6 +25,8 @@ class OrganizationModel(Base):
     suspended_at = Column(DateTime, nullable=True)
     suspended_reason = Column(String, nullable=True)
 
+    billing_card_last4 = Column(String(4), nullable=True)
+
     # Relationships
     clinics = relationship(
         "OrganizationClinicModel",

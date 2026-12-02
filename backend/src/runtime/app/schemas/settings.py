@@ -24,7 +24,7 @@ class SettingsUpdate(BaseModel):
     notify_copay: Optional[bool] = None
     reminder_interval: Optional[str] = None
 
-    # Billing
+    # Recognize legacy writes so they can be explicitly refused and audited.
     active_plan: Optional[str] = None
     payment_card: Optional[str] = None
 
@@ -50,8 +50,6 @@ class SettingsResponse(BaseModel):
     notify_copay: bool
     reminder_interval: str
 
-    active_plan: str
-    payment_card: str
     currency: Optional[str] = "USD"
     deployment_region: Optional[str] = "US"
     # MS-001: whose configuration this is

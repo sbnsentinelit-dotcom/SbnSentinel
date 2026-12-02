@@ -1,3 +1,4 @@
+from matrix_accounts import assigned_user
 import pytest
 from fastapi.testclient import TestClient
 import uuid
@@ -49,13 +50,7 @@ def setup_db():
 
 @pytest.fixture(scope="function")
 def mock_admin():
-    class MockAdmin:
-        org_id = "SYSTEM_GLOBAL"
-        clinic_id = None
-        id = "admin123"
-        role = "System Administrator"
-        is_active = True
-    app.dependency_overrides[get_current_user] = lambda: MockAdmin()
+    app.dependency_overrides[get_current_user] = lambda: assigned_user("Organization Administrator", "org_123")
     yield
     app.dependency_overrides.clear()
 
@@ -187,6 +182,7 @@ def test_unknown_blocks_retry(setup_db, mock_admin):
 
     action_id = f"act_{uuid.uuid4().hex[:8]}"
     db.add(OperationalActionModel(
+        org_id="org_123", clinic_id="target_123",
         action_id=action_id,
         authorization_reference=decision_id,
         journey_id=journey_id,
@@ -222,6 +218,7 @@ def test_outcome_persistence(setup_db, mock_admin):
 
     action_id = f"act_{uuid.uuid4().hex[:8]}"
     db.add(OperationalActionModel(
+        org_id="org_123", clinic_id="target_123",
         action_id=action_id,
         authorization_reference=decision_id,
         journey_id=journey_id,
@@ -282,7 +279,7 @@ def test_governance_target_and_type_rejection(setup_db, mock_admin):
     }
     response = client.post("/api/v1/actions/", json=payload_invalid_type)
     assert response.status_code == 403
-    assert "not permitted by governance mapping" in response.json()["detail"]
+    assert response.json()["detail"] == "Access denied"
 
     # Test invalid target
     payload_invalid_target = {
@@ -293,7 +290,7 @@ def test_governance_target_and_type_rejection(setup_db, mock_admin):
     }
     response2 = client.post("/api/v1/actions/", json=payload_invalid_target)
     assert response2.status_code == 403
-    assert "match intended target" in response2.json()["detail"]
+    assert response2.json()["detail"] == "Access denied"
 
 
 def test_failed_retry_limits(setup_db, mock_admin):
@@ -304,6 +301,7 @@ def test_failed_retry_limits(setup_db, mock_admin):
 
     action_id = f"act_{uuid.uuid4().hex[:8]}"
     db.add(OperationalActionModel(
+        org_id="org_123", clinic_id="target_123",
         action_id=action_id,
         authorization_reference=decision_id,
         journey_id=journey_id,
@@ -328,6 +326,7 @@ def test_failed_retry_limits(setup_db, mock_admin):
     db.close()
 
     # Attempt execute
+    app.dependency_overrides[get_current_user] = lambda: assigned_user("Clinic Administrator", "org_123", "target_123")
     response = client.post("/api/v1/actions/execute", json={"action_id": action_id})
     # Since attempts = 3, it should exceed limit or return error
     assert response.status_code in (400, 409)
@@ -345,6 +344,7 @@ def test_production_fail_closed_executor(setup_db, mock_admin, monkeypatch):
 
     action_id = f"act_{uuid.uuid4().hex[:8]}"
     db.add(OperationalActionModel(
+        org_id="org_123", clinic_id="target_123",
         action_id=action_id,
         authorization_reference=decision_id,
         journey_id=journey_id,
@@ -357,6 +357,7 @@ def test_production_fail_closed_executor(setup_db, mock_admin, monkeypatch):
     db.commit()
     db.close()
 
+    app.dependency_overrides[get_current_user] = lambda: assigned_user("Clinic Administrator", "org_123", "target_123")
     response = client.post("/api/v1/actions/execute", json={"action_id": action_id})
     # Production should block it, actions.py translates BLOCKED to 409
     assert response.status_code == 409
@@ -371,6 +372,7 @@ def test_outcome_mismatch_behavior(setup_db, mock_admin):
 
     action_id = f"act_{uuid.uuid4().hex[:8]}"
     db.add(OperationalActionModel(
+        org_id="org_123", clinic_id="target_123",
         action_id=action_id,
         authorization_reference=decision_id,
         journey_id=journey_id,

@@ -5,7 +5,8 @@ a Clinic Administrator may edit their own clinic. Every change is audited."""
 from datetime import datetime
 from typing import Any, Dict, List, Optional
 
-from fastapi import APIRouter, Depends, HTTPException
+from app.api.permissions import PermissionRouter
+from fastapi import Depends, HTTPException
 from pydantic import BaseModel
 from sqlalchemy import func
 from sqlalchemy.orm import Session
@@ -17,7 +18,13 @@ from app.db.database import get_db
 from app.models.clinic import ClinicModel
 from app.models.user import User
 
-router = APIRouter()
+router = PermissionRouter()
+
+
+def _read_view(db, clinic, actor):
+    if actor.role in CLINIC_EDITORS:
+        return view(db, clinic)
+    return {"id": clinic.id, "name": clinic.name, "org_id": clinic.org_id, "status": clinic.status}
 
 
 def _iso(d):
@@ -79,12 +86,12 @@ def get_clinics(
     q = db.query(ClinicModel)
     if ids is not None:
         q = q.filter(ClinicModel.id.in_(ids or ["__none__"]))
-    return [view(db, c) for c in q.order_by(ClinicModel.name).all()]
+    return [_read_view(db, c, current_user) for c in q.order_by(ClinicModel.name).all()]
 
 
 @router.get("/{clinic_id}")
 def get_clinic(clinic_id: str, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
-    return view(db, clinic_for(db, current_user, clinic_id))
+    return _read_view(db, clinic_for(db, current_user, clinic_id), current_user)
 
 
 class ClinicIn(BaseModel):

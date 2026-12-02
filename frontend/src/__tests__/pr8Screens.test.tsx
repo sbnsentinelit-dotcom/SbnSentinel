@@ -181,6 +181,33 @@ describe('PR #8 screens', () => {
     expect(screen.getByText(/1 of 2 connections failed/)).toBeTruthy();
   });
 
+  test('platform invoice history follows the selected organization and only displays saved invoices', async () => {
+    install(url => {
+      if (url.endsWith('/api/v1/organizations')) return json([
+        { id: 'SYN-A', name: 'Synthetic A', status: 'Active' },
+        { id: 'SYN-B', name: 'Synthetic B', status: 'Active' },
+      ]);
+      if (url.endsWith('/billing/invoices?org_id=SYN-A')) return json([
+        { id: 'fixture-invoice', amount: 32, currency: 'USD', date: 'Jan 1, 2026', status: 'Pending' },
+      ]);
+      if (url.endsWith('/billing/invoices?org_id=SYN-B')) return json([]);
+      if (url.includes('/super-admin/stats')) return json({});
+      if (url.endsWith('/pasme/health')) return json({ metrics: {}, modules: {} });
+      return json([]);
+    });
+    render(<SuperAdminPanel user={{}} onLogout={() => {}} canReadInvoices />);
+    fireEvent.click(await screen.findByRole('button', { name: /Subscriptions & Revenue/ }));
+    const select = await screen.findByRole('combobox', { name: /Financial organization/ });
+    await screen.findByRole('option', { name: 'Synthetic A' });
+    expect(calls.some(call => call.url.includes('/billing/invoices'))).toBe(false);
+    fireEvent.change(select, { target: { value: 'SYN-A' } });
+    await screen.findByText('fixture-invoice');
+    fireEvent.change(select, { target: { value: 'SYN-B' } });
+    await screen.findByText('No invoices for this organization.');
+    expect(screen.queryByText('fixture-invoice')).toBeNull();
+    expect(screen.queryByText(/INV-2026-00/)).toBeNull();
+  });
+
   test('the Platform Administrator edits an organization name and time zone', async () => {
     install((url, method, body) => {
       if (url.endsWith('/api/v1/organizations') && method === 'GET') {
@@ -215,12 +242,11 @@ describe('PR #8 screens', () => {
     expect(screen.getByText('Pending Clinic Registrations')).toBeTruthy();
   });
 
-  test('Export Audit Log stays in place, disabled, marked Not in V1', async () => {
+  test('Audit Logs offers no export (not in V1; owner removed the control, MS-002 Q11)', async () => {
     install(() => json([]));
     render(<AuditLogsView />);
-    const button = await screen.findByRole('button', { name: /Export Audit Log \(Not in V1\)/ });
-    expect((button as HTMLButtonElement).disabled).toBe(true);
-    fireEvent.click(button);
+    expect(await screen.findByText('System Audit Logs')).toBeTruthy();
+    expect(screen.queryByRole('button', { name: /Export Audit Log/ })).toBeNull();
     expect(calls.some(c => /export/i.test(c.url))).toBe(false);
   });
 
@@ -344,3 +370,30 @@ describe('PR #8 re-audit A2: the screen follows the server idle rule', () => {
   });
 });
 
+
+
+test('MS-002 billing uses the saved rows and distinguishes empty history from a failed load', async () => {
+  let mode: 'paid' | 'empty' | 'error' = 'paid';
+  install(url => {
+    if (url.includes('/billing/subscription')) return json({plans: [], plan_id: null, payment_card: null});
+    if (url.includes('/billing/invoices')) {
+      if (mode === 'error') return json({detail: 'Unavailable'}, 503);
+      return json(mode === 'paid' ? [{id: 'test-invoice', amount: 17.5, currency: 'USD', date: 'Nov 28, 2026', status: 'Pending'}] : []);
+    }
+    return json({});
+  });
+  const view = render(<SettingsView activeMenuProp="billing" billingView billingManage />);
+  expect(await screen.findByText('test-invoice')).toBeTruthy();
+  expect(screen.getByText('Pending')).toBeTruthy();
+  expect(screen.queryByText('Paid')).toBeNull();
+  mode = 'empty';
+  view.rerender(<SettingsView activeMenuProp="general" billingView billingManage />);
+  view.rerender(<SettingsView activeMenuProp="billing" billingView billingManage />);
+  expect(await screen.findByText('No invoices yet.')).toBeTruthy();
+  expect(screen.queryByText('test-invoice')).toBeNull();
+  mode = 'error';
+  view.rerender(<SettingsView activeMenuProp="general" billingView billingManage />);
+  view.rerender(<SettingsView activeMenuProp="billing" billingView billingManage />);
+  expect(await screen.findByText('Billing information could not be loaded.')).toBeTruthy();
+  expect(screen.queryByText('No invoices yet.')).toBeNull();
+});

@@ -88,6 +88,22 @@ export type FlowSnapshot = {
   departments: string[];
 };
 
+/** Validate the operational response before mounting queue-only controls. */
+export function isQueueSnapshot(value: unknown): value is FlowSnapshot {
+  if (!value || typeof value !== 'object') return false;
+  const row = value as Record<string, unknown>;
+  const hasRows = (rows: unknown, keys: string[]) => Array.isArray(rows) &&
+    rows.every(item => item && keys.every(key => typeof item[key] === 'string'));
+  return row.projection === 'queue' && typeof row.clinic_id === 'string' && !!row.feed &&
+    typeof row.cards === 'object' && row.cards !== null && ['checked_in', 'in_consultation', 'avg_wait', 'delayed']
+      .every(key => {
+        const card = (row.cards as Record<string, FlowCard>)[key];
+        return typeof card?.display === 'string' && Array.isArray(card.spark);
+      }) && hasRows(row.queue, ['id', 'status']) && hasRows(row.rooms, ['name', 'status']) &&
+    hasRows(row.suggestions, ['id', 'text']) && hasRows(row.doctors, ['name']) &&
+    Array.isArray(row.departments) && row.departments.every(item => typeof item === 'string');
+}
+
 export type FlowActionResult = {
   action_id: string;
   action_type: string;
